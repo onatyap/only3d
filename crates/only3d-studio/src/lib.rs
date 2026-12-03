@@ -16,6 +16,7 @@ pub mod tested;
 pub mod describe;
 pub mod drying;
 pub mod inventory;
+pub mod lan_mode;
 pub mod live;
 pub mod machine;
 pub mod presets;
@@ -32,6 +33,7 @@ pub mod timelapse;
 pub mod timing;
 pub mod trays;
 pub mod tools;
+pub mod update;
 pub mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -136,6 +138,8 @@ pub struct Studio {
     pub printer: Option<printer::PrinterSession>,
     /// The last print this session started, so a repeated start of it is refused (F-32).
     pub last_start: Option<printer::Started>,
+    /// `describe` has passed on the news of a newer only3d in this session.
+    pub update_told: bool,
     evaluated: Option<(u64, Arc<Vec<EvaluatedObject>>)>,
     /// The active plate's share of `evaluated`, keyed by (revision, plate).
     evaluated_plate: Option<(u64, u32, Arc<Vec<EvaluatedObject>>)>,
@@ -179,6 +183,7 @@ impl Studio {
             machine: machine::default_provider(),
             printer: None,
             last_start: None,
+            update_told: false,
             evaluated: None,
             evaluated_plate: None,
             fit_cache: None,

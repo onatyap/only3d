@@ -160,6 +160,14 @@ pub enum PrintStage {
     Sending,
     Sent(String),
     SendFailed(String),
+    /// The printer refuses only3d's commands (cloud mode, or Developer Mode off): why, and the
+    /// last check's answer (F-55).
+    LanMode { why: String, check: Option<String> },
+}
+
+/// A print error that means the printer refuses only3d's commands as unsigned.
+fn refuses_unsigned(e: &only3d_studio::ToolError) -> bool {
+    e.code == "printer_auth_required" || e.message.contains(only3d_studio::printer::SIGNED_COMMANDS_HMS)
 }
 
 /// The print dialog's trays: which tray feeds each filament, as `print` takes them. A tray whose
@@ -687,7 +695,7 @@ pub struct App {
     /// The graphics adapter the window draws with (see `adapter`).
     pub(crate) gpu: egui_wgpu::wgpu::AdapterInfo,
     /// A newer only3d, once the daily check (`update`) has found one.
-    pub(crate) update: Option<crate::update::Slot>,
+    pub(crate) update: crate::update::UpdateUi,
 }
 
 pub const PRIMITIVES: [(&str, &str); 12] = [
@@ -933,12 +941,12 @@ impl App {
             show_stats: env("ONLY3D_GUI_STATS").is_some_and(|v| v != "0"),
             started_ms: only3d_studio::now_ms(),
             gpu,
-            update: None,
+            update: Default::default(),
         };
-        // a newer version? once a day, in the background (Preferences turns it off)
-        if app.persist && app.cfg.check_updates && crate::update::now_s().saturating_sub(app.cfg.update_checked) > 86_400 {
-            app.cfg.update_checked = crate::update::now_s();
-            app.update = Some(crate::update::check_in_background(cc.egui_ctx.clone()));
+        // a newer version? what is known, and once a day a check in the background (Preferences
+        // turns it off); a test window never asks
+        if app.persist {
+            app.update = crate::update::UpdateUi::start(&cc.egui_ctx, app.cfg.check_updates);
         }
         // the last run crashed: say so, once, and offer the report
         if app.shot.is_none() {
@@ -1127,7 +1135,22 @@ impl App {
                     "shortcuts" => app.show_shortcuts = true,
                     "agent" => app.dialog = Some(Dialog::ConnectAgent(Default::default())),
                     // the status bar's "newer version" chip, for a made-up release
-                    "update" => app.update = Some(Arc::new(Mutex::new(Some(crate::update::Newer { version: "0.2.0".into(), url: crate::update::RELEASES.into() })))),
+                    // the print dialog when the printer refuses only3d's commands (cloud mode)
+                    "lan_mode" => {
+                        app.print_modal = Some(PrintStage::LanMode {
+                            why: "not printing: the printer refused the start command and stays idle (alert 0500_0500_0001_0007). It accepts only commands signed by Bambu's own apps: it is in cloud mode, or Developer Mode is off.".into(),
+                            check: None,
+                        });
+                    }
+                    "update" => {
+                        app.update.news = Some(crate::update::News::Newer(only3d_studio::update::Release {
+                            version: "0.3.0".into(),
+                            url: only3d_studio::update::RELEASES.into(),
+                            changes: vec!["Gyroid infill and Arachne walls".into(), "A printer that refuses only3d's commands says so before you approve".into()],
+                            assets: Vec::new(),
+                        }));
+                        app.update.open = true;
+                    }
                     // the crash dialog, with a made-up report
                     "crashed" => app.dialog = Some(Dialog::Crashed { file: only3d_studio::crash::dir().join("crash-1763400000000.txt"), what: "index out of bounds: the len is 3 but the index is 7".into() }),
                     "preferences" | "prefs" => app.show_prefs = true,
@@ -1454,6 +1477,7 @@ impl App {
                 }
                 self.print_modal = Some(match r {
                     Ok(o) => PrintStage::Ready(Box::new(PrintChoice::new(o.data, self.cfg.record_timelapse))),
+                    Err(e) if refuses_unsigned(&e) => PrintStage::LanMode { why: e.message, check: None },
                     Err(e) => PrintStage::Failed(format!("{}\n\n→ {}", e.message, e.hint)),
                 });
             }
@@ -1475,8 +1499,17 @@ impl App {
             (Kind::PrintConfirm, r) => {
                 self.print_modal = Some(match r {
                     Ok(o) => PrintStage::Sent(o.text),
+                    Err(e) if refuses_unsigned(&e) => PrintStage::LanMode { why: e.message, check: None },
                     Err(e) => PrintStage::SendFailed(format!("{}\n\n→ {}", e.message, e.hint)),
                 });
+            }
+            (Kind::LanCheck, r) => {
+                if let Some(PrintStage::LanMode { check, .. }) = &mut self.print_modal {
+                    *check = Some(match r {
+                        Ok(o) => o.text,
+                        Err(e) => format!("{}\n→ {}", e.message, e.hint),
+                    });
+                }
             }
             (Kind::PrinterStatus, r) => {
                 if let Ok(o) = &r {
@@ -1538,6 +1571,22 @@ impl App {
                     }
                 }
             }
+            (Kind::Update, r) => match r {
+                Ok(o) => {
+                    let restart = o.data.get("restart").and_then(Value::as_bool).unwrap_or(false);
+                    let quit = o.data.get("quit").and_then(Value::as_bool).unwrap_or(false);
+                    self.update.installed(restart);
+                    self.toast(o.text.lines().next().unwrap_or("Updated").to_string(), false);
+                    if quit {
+                        // the installer replaces this copy: it can't while the window is open
+                        self.leave(Leave::Close);
+                    }
+                }
+                Err(e) => {
+                    self.update.busy = false;
+                    self.update.error = Some(format!("{}\n→ {}", e.message, e.hint));
+                }
+            },
             (Kind::Report, r) => match r {
                 Ok(o) => {
                     if d.tool == "printer_file" {
@@ -4265,6 +4314,11 @@ impl App {
                 self.close_ok = true;
                 self.egui.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            Leave::Restart => {
+                only3d_studio::update::relaunch();
+                self.close_ok = true;
+                self.egui.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             Leave::New => self.worker.call("new_project", json!({}), Kind::Plain),
             Leave::Open(paths) => self.open_paths_now(paths),
         }
@@ -4286,6 +4340,8 @@ pub(crate) enum Leave {
     New,
     /// Open files: a project replaces the open one, models import into it.
     Open(Vec<PathBuf>),
+    /// Start the updated only3d and close this one.
+    Restart,
 }
 
 fn is_project(p: &std::path::Path) -> bool {

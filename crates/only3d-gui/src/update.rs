@@ -1,86 +1,91 @@
-//! Telling people about new versions: at most once a day the window asks GitHub for only3d's
-//! newest release, and if it's newer, a chip in the status bar links to it. Nothing about you or
-//! your projects is sent; Preferences turns it off.
+//! The window's side of updates (`only3d_studio::update` does the work). When a newer only3d is
+//! out, a chip in the status bar says so; clicking it shows what's new with Update now, Release
+//! notes and Skip this version. Once it's installed the chip offers Restart. Nothing pops up on
+//! its own. Preferences turns the daily check off.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-use eframe::egui;
-use serde_json::Value;
+use only3d_studio::update::{self, Release};
 
-const API: &str = "https://api.github.com/repos/onatyap/only3d/releases?per_page=10";
-/// Where the releases are, for people.
-pub const RELEASES: &str = "https://github.com/onatyap/only3d/releases";
-
-/// A release newer than this build.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Newer {
-    pub version: String,
-    pub url: String,
+/// What the status bar says about updates.
+#[derive(Clone, Debug, PartialEq)]
+pub enum News {
+    /// A newer version is out.
+    Newer(Release),
+    /// A newer version is installed: restart to use it.
+    Restart(String),
 }
 
-/// Filled in by the background check (`None` until then, or when this build is current).
-pub type Slot = Arc<Mutex<Option<Newer>>>;
+#[derive(Default)]
+pub struct UpdateUi {
+    pub news: Option<News>,
+    /// The panel under the chip is open.
+    pub open: bool,
+    /// Downloading and installing.
+    pub busy: bool,
+    /// The last install's error, shown in the panel.
+    pub error: Option<String>,
+    /// Set by the background check when its answer is in.
+    fresh: Arc<AtomicBool>,
+    last_read: Option<std::time::Instant>,
+}
 
-/// Ask in the background; the window redraws when the answer is in.
-pub fn check_in_background(ctx: egui::Context) -> Slot {
-    let slot: Slot = Arc::default();
-    let s = slot.clone();
-    std::thread::spawn(move || {
-        let agent = format!("User-Agent: only3d/{}", env!("CARGO_PKG_VERSION"));
-        let Ok(out) = only3d_model::proc::command("curl").args(["-fsS", "-m", "8", "-H", "Accept: application/vnd.github+json", "-H", &agent, API]).output() else { return };
-        if let Some(n) = newest(&String::from_utf8_lossy(&out.stdout), env!("CARGO_PKG_VERSION")) {
-            *s.lock().unwrap_or_else(|p| p.into_inner()) = Some(n);
+impl UpdateUi {
+    /// Start: read what is known, and ask GitHub in the background when the last check is a day
+    /// old (and checking is on).
+    pub fn start(ctx: &eframe::egui::Context, checking: bool) -> Self {
+        update::set_checking(checking);
+        let mut u = UpdateUi::default();
+        u.read();
+        let (fresh, ctx) = (u.fresh.clone(), ctx.clone());
+        update::refresh_in_background(move |_| {
+            fresh.store(true, Ordering::Relaxed);
             ctx.request_repaint();
+        });
+        u
+    }
+
+    /// Re-read the shared state: after the background check, and every few minutes (another
+    /// window or an agent may have checked or installed).
+    pub fn poll(&mut self) {
+        // `start` reads first; a window that never started (tests, the demo) keeps what it has
+        let due = self.last_read.is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(300));
+        if self.fresh.swap(false, Ordering::Relaxed) || (due && !self.busy) {
+            self.read();
         }
-    });
-    slot
-}
+    }
 
-/// The newest release in GitHub's release list that is newer than `current` (drafts aside;
-/// pre-releases count, since every only3d release is one for now).
-pub fn newest(json: &str, current: &str) -> Option<Newer> {
-    let cur = version(current)?;
-    let list: Value = serde_json::from_str(json).ok()?;
-    list.as_array()?
-        .iter()
-        .filter(|r| !r["draft"].as_bool().unwrap_or(false))
-        .filter_map(|r| {
-            let tag = r["tag_name"].as_str()?;
-            Some((version(tag)?, tag.trim_start_matches('v').to_string(), r["html_url"].as_str()?.to_string()))
+    fn read(&mut self) {
+        self.last_read = Some(std::time::Instant::now());
+        self.news = match update::waiting_restart() {
+            Some(v) => Some(News::Restart(v)),
+            None => update::to_show().map(News::Newer),
+        };
+    }
+
+    /// The chip's words.
+    pub fn chip(&self) -> Option<String> {
+        Some(match self.news.as_ref()? {
+            _ if self.busy => "Updating only3d…".to_string(),
+            News::Newer(r) => format!("only3d {} is out", r.version),
+            News::Restart(v) => format!("Restart for only3d {v}"),
         })
-        .filter(|(v, _, _)| *v > cur)
-        .max_by(|a, b| a.0.cmp(&b.0))
-        .map(|(_, version, url)| Newer { version, url })
-}
+    }
 
-/// "v0.2.1-beta" -> (0, 2, 1)
-fn version(v: &str) -> Option<(u64, u64, u64)> {
-    let core = v.trim().trim_start_matches('v').split(['-', '+']).next()?;
-    let mut parts = core.split('.').map(|x| x.parse::<u64>().ok());
-    Some((parts.next()??, parts.next().flatten().unwrap_or(0), parts.next().flatten().unwrap_or(0)))
-}
+    pub fn skip(&mut self) {
+        if let Some(News::Newer(r)) = &self.news {
+            update::skip(&r.version);
+        }
+        self.news = None;
+        self.open = false;
+    }
 
-/// Seconds since the Unix epoch.
-pub fn now_s() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_newer_release_counts() {
-        let json = r#"[
-            {"tag_name": "v0.3.0", "draft": true, "html_url": "https://x/v0.3.0"},
-            {"tag_name": "v0.2.1", "draft": false, "prerelease": true, "html_url": "https://x/v0.2.1"},
-            {"tag_name": "v0.1.0", "draft": false, "html_url": "https://x/v0.1.0"},
-            {"tag_name": "nightly", "draft": false, "html_url": "https://x/nightly"}
-        ]"#;
-        assert_eq!(newest(json, "0.1.0"), Some(Newer { version: "0.2.1".into(), url: "https://x/v0.2.1".into() }));
-        assert_eq!(newest(json, "0.2.1"), None, "the same version");
-        assert_eq!(newest(json, "0.10.0"), None, "compared as numbers, not text");
-        assert_eq!(newest("not json", "0.1.0"), None);
-        assert_eq!(newest(r#"{"message": "Not Found"}"#, "0.1.0"), None, "a private repo answers 404");
+    /// After `update` with install: true.
+    pub fn installed(&mut self, restart: bool) {
+        self.busy = false;
+        self.error = None;
+        self.read();
+        self.open = restart;
     }
 }

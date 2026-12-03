@@ -45,6 +45,13 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<McpAction>,
     },
+    /// Update only3d to the newest release: download it from GitHub, check it against the
+    /// release's checksums, and install it the way this copy was installed.
+    Update {
+        /// Only say whether a newer version is out, and what changed.
+        #[arg(long)]
+        check: bool,
+    },
     /// List every tool with its JSON Schema (the complete API).
     Tools {
         /// Only names and one-line descriptions.
@@ -262,6 +269,28 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let cmd = cli.cmd.unwrap_or(Cmd::Gui { input: None, no_live: false, screenshot: None });
     match cmd {
+        Cmd::Update { check } => {
+            use only3d_studio::update;
+            let err = |e: only3d_studio::tools::ToolError| anyhow::anyhow!("{} ({})", e.message, e.hint);
+            let newer = update::check_now().map_err(err)?;
+            let Some(r) = newer else {
+                println!("only3d {} is the newest version.", update::current());
+                return Ok(());
+            };
+            println!("only3d {} is out (you have {}).", r.version, update::current());
+            for c in &r.changes {
+                println!("  - {c}");
+            }
+            println!("Release notes: {}", r.url);
+            if check {
+                println!("Run `only3d update` to install it.");
+                return Ok(());
+            }
+            println!("Downloading and installing…");
+            let done = update::install(Some(r)).map_err(err)?;
+            println!("{}", done.message);
+            Ok(())
+        }
         Cmd::Gui { input, no_live, screenshot } => {
             #[cfg(feature = "gui")]
             {

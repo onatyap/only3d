@@ -40,7 +40,7 @@ Code, Cursor and any other MCP client.
   camera.
 - `SHA256SUMS.txt` lists each file's checksum.
 - No telemetry: [what only3d connects to](https://github.com/onatyap/only3d/blob/main/docs/privacy.md).
-  [Code signing policy](https://github.com/onatyap/only3d/blob/main/docs/code-signing.md).
+  [Code signing policy](https://github.com/onatyap/only3d/blob/main/docs/code-signing.md): Windows builds are to be signed through SignPath Foundation (applied for; unsigned until then).
 
 What changed: [CHANGELOG.md](https://github.com/onatyap/only3d/blob/main/CHANGELOG.md).
 

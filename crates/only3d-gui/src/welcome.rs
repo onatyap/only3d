@@ -276,7 +276,7 @@ impl App {
         egui::Frame::new().fill(p.elevated).corner_radius(4).inner_margin(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new("Turn on LAN Only mode and Developer Mode in the printer's network settings. Without them only3d can still show the printer's status, but Bambu's firmware refuses prints sent from other apps. With LAN Only on, the Bambu Handy app and cloud printing stop working.")
+                RichText::new("Turn on LAN Only mode and then Developer Mode in the printer's network settings (on the H2 series, P2S and X1: Settings ▸ Network; on the P1 and A1: Settings ▸ WLAN). Without them only3d can still show the printer's status, but Bambu's firmware refuses prints sent from other apps, and you print from Bambu Studio instead. With LAN Only on, the Bambu Handy app and cloud printing stop working. If a print is refused, the print dialog shows the steps for your model.")
                     .size(11.5)
                     .color(p.muted),
             );

@@ -3299,6 +3299,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "spade",
  "thiserror 2.0.21",
  "zip",
 ]

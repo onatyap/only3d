@@ -332,4 +332,7 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           sed "s/__VERSION__/$version/g" packaging/release-notes.md > notes.md
+          # what changed in this version, from CHANGELOG.md's "## <version>" section: the app
+          # shows its bullets' bold leads when it says a new version is out
+          { echo; echo "## What changed"; echo; awk -v v="$version" '/^## /{f=(index($0, "## " v)==1); next} f' CHANGELOG.md; } >> notes.md
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --prerelease --title "only3d $version" --notes-file notes.md

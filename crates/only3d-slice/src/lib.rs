@@ -6,7 +6,9 @@
 //! few milliseconds. Machine-specific start/end G-code comes from a [`gcode::MachineHooks`]
 //! implementation (the H2D one renders Bambu Studio's own templates).
 
+pub mod arachne;
 pub mod gcode;
+pub mod gyroid;
 pub mod multi;
 pub mod package;
 pub mod planner;
@@ -25,7 +27,7 @@ use serde::Serialize;
 pub use gcode::{FilamentChange, GenericHooks, JobInfo, MachineHooks, NozzleSetup, PrintStats};
 pub use multi::{TowerInfo, TowerSpec};
 pub use planner::{Feature, LayerPlan, Path};
-pub use settings::{Dialect, Flavor, FuzzySkin, InfillPattern, SeamPosition, SliceSettings, SupportType, WallOrder};
+pub use settings::{Dialect, Flavor, FuzzySkin, InfillPattern, SeamPosition, SliceSettings, SupportType, WallGenerator, WallOrder};
 pub use slicer::LayerStack;
 
 #[derive(Debug, thiserror::Error)]

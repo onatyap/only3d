@@ -74,6 +74,10 @@ pub fn gate(tool: &str, args: &Value) -> Option<String> {
         },
         "printer_alert" if !matches!(s("action").as_str(), "" | "list") => Some(format!("Answer the printer's alert: {}{printer}", s("action"))),
         "printer_nozzle" => Some(format!("Switch to the {} nozzle{printer} (the toolhead moves)", s("side"))),
+        // replacing the app itself is the user's call
+        "update" if args.get("install").and_then(Value::as_bool) == Some(true) => {
+            Some(format!("Update only3d to {}", crate::update::known().map(|r| r.version).unwrap_or_else(|| "the newest version".into())))
+        }
         _ => None,
     }
 }
@@ -263,6 +267,8 @@ mod tests {
     fn only_risky_printer_actions_are_gated() {
         assert!(gate("print", &json!({"confirm": true})).is_some());
         assert!(gate("print", &json!({})).is_none(), "the preflight alone is read-only");
+        assert!(gate("update", &json!({"install": true})).is_some());
+        assert!(gate("update", &json!({})).is_none(), "checking is read-only");
         assert!(gate("printer_control", &json!({"action": "stop"})).is_some());
         assert!(gate("printer_control", &json!({"action": "pause"})).is_none());
         assert!(gate("printer_control", &json!({"action": "stop", "hold_bed": true})).unwrap().contains("keep the bed hot"));

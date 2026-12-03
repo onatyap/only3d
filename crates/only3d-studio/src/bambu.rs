@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use only3d_model::{EvaluatedObject, Project};
 use only3d_profiles::job::{self, LayerEvent, PrintSetup, TimelapseEvent};
 use only3d_profiles::{BedType, Config, ConfigValue, Context, FilamentSummary, ListFilter, MachineSummary, PresetKind, ProcessSummary, ProfileStore, Template};
-use only3d_slice::{FuzzySkin, InfillPattern, JobInfo, MachineHooks, SeamPosition, SliceSettings, SupportType, WallOrder};
+use only3d_slice::{FuzzySkin, InfillPattern, JobInfo, MachineHooks, SeamPosition, SliceSettings, SupportType, WallGenerator, WallOrder};
 
 use crate::machine::{apply_overrides, MachineProvider, MachineSetup};
 use crate::ToolError;
@@ -275,6 +275,7 @@ impl MachineProvider for BambuProvider {
             .map(|e| format!("{} {}", machine.get_str_at("extruder_type", e).unwrap_or("Direct Drive"), machine.get_str_at("default_nozzle_volume_type", e).unwrap_or("Standard")))
             .collect();
         only3d_profiles::gcode_config::collapse_variants(&mut project_settings, &machine, &process_cfg, &fil_cfg[0], &ext_variants, extruder);
+        settings_as_printed(&mut project_settings, g.infill_pattern, g.wall_generator, g.dialect.bambu, &mut notes);
 
         Ok(MachineSetup {
             settings: g,
@@ -420,6 +421,7 @@ fn setup_multi(project: &Project, objects: &[EvaluatedObject], used: &[u32]) -> 
     project_settings.insert("filament_colour", project.filaments.iter().map(|f| f.color.clone()).collect::<Vec<_>>());
     let auto = project.filaments.iter().any(|f| f.nozzle == only3d_model::NozzleSel::Auto);
     job_keys_multi(&mut project_settings, &machine, &process, &fil_cfgs, &extruders, &project.filaments, auto);
+    settings_as_printed(&mut project_settings, g.infill_pattern, g.wall_generator, g.dialect.bambu, &mut notes);
 
     // the tower: front centre of the area both nozzles reach, out of the objects' way
     let w = machine.get_f64_at("nozzle_diameter", 0).unwrap_or(0.4) * 1.25;
@@ -586,15 +588,15 @@ fn base_settings(machine: &Config, process: &Config, fil: &Config, extruder: usi
         top_layers: ps.top_shell_layers.max(0) as u32,
         bottom_layers: ps.bottom_shell_layers.max(0) as u32,
         infill_density: ps.sparse_infill_density / 100.0,
-        infill_pattern: match ps.sparse_infill_pattern.as_str() {
-            "concentric" => InfillPattern::Concentric,
-            "line" | "zig-zag" | "monotonic" | "monotonicline" | "alignedrectilinear" => InfillPattern::Rectilinear,
-            _ => InfillPattern::Grid,
-        },
+        infill_pattern: infill_of(&ps.sparse_infill_pattern),
         infill_angle: ps.infill_direction,
         infill_wall_overlap: ps.infill_wall_overlap,
         seam: if ps.seam_position == "nearest" { SeamPosition::Nearest } else { SeamPosition::Rear },
         wall_order: if ps.wall_infill_order.contains("outer wall/inner wall") { WallOrder::OuterInner } else { WallOrder::InnerOuter },
+        wall_generator: if ps.wall_generator == "arachne" { WallGenerator::Arachne } else { WallGenerator::Classic },
+        // Bambu's defaults: 85% and 25% of the nozzle
+        min_bead_width: of_nozzle(process, "min_bead_width", ps.variant_row, ext.nozzle_diameter, 0.85),
+        min_feature_size: of_nozzle(process, "min_feature_size", ps.variant_row, ext.nozzle_diameter, 0.25),
         brim_width: if ps.brim.brim_type == "no_brim" { 0.0 } else if ps.brim.brim_type == "auto_brim" { auto_brim(objects) } else { ps.brim.width },
         brim_gap: ps.brim.object_gap,
         skirt_loops: ps.brim.skirt_loops.max(0) as u32,
@@ -716,6 +718,57 @@ fn base_settings(machine: &Config, process: &Config, fil: &Config, extruder: usi
         s.start_part_fan = (aux && s.fan_off_first_layers > 0).then_some(0.0);
     }
     Ok((s, fs))
+}
+
+/// A length Bambu gives as a share of the nozzle ("85%") or in mm.
+fn of_nozzle(cfg: &Config, key: &str, row: usize, nozzle: f64, default: f64) -> f64 {
+    let raw = cfg.get_str_at(key, row).or_else(|| cfg.get_str(key)).unwrap_or("").trim().to_string();
+    match raw.strip_suffix('%') {
+        Some(p) => p.trim().parse::<f64>().map(|v| v / 100.0 * nozzle).unwrap_or(default * nozzle),
+        None => raw.parse::<f64>().unwrap_or(default * nozzle),
+    }
+}
+
+/// The infill only3d prints for a Bambu or OrcaSlicer `sparse_infill_pattern`: its own, or grid
+/// for a pattern it doesn't have ([`native_infill`] says which).
+fn infill_of(name: &str) -> InfillPattern {
+    match name {
+        "concentric" => InfillPattern::Concentric,
+        "gyroid" => InfillPattern::Gyroid,
+        "line" | "zig-zag" | "rectilinear" | "monotonic" | "monotonicline" | "alignedrectilinear" => InfillPattern::Rectilinear,
+        _ => InfillPattern::Grid,
+    }
+}
+
+/// Whether only3d's slicer prints `sparse_infill_pattern` as asked (gyroid, cubic, lightning…
+/// it doesn't).
+fn native_infill(name: &str) -> bool {
+    matches!(name, "" | "grid" | "concentric" | "gyroid" | "line" | "zig-zag" | "rectilinear" | "monotonic" | "monotonicline" | "alignedrectilinear")
+}
+
+/// F-54: the job's config says what this slice prints. A process asking for an infill only3d's
+/// slicer doesn't have (cubic, lightning…) gets a warning naming what it prints instead, and the
+/// config (the G-code's CONFIG block and project_settings.config) names that, so the file never
+/// claims a pattern the G-code doesn't have. An infill or wall generator set with set_process is
+/// written there too.
+fn settings_as_printed(cfg: &mut Config, infill: InfillPattern, walls: WallGenerator, bambu: bool, notes: &mut Vec<String>) {
+    let asked = cfg.get_str("sparse_infill_pattern").unwrap_or("").to_string();
+    let ours = match infill {
+        InfillPattern::Grid => "grid",
+        InfillPattern::Rectilinear if bambu => "zig-zag",
+        InfillPattern::Rectilinear => "rectilinear",
+        InfillPattern::Concentric => "concentric",
+        InfillPattern::Gyroid => "gyroid",
+    };
+    if !native_infill(&asked) && infill_of(&asked) == infill {
+        notes.push(format!(
+            "the process asks for {asked} infill, which only3d's slicer doesn't have: this slice prints {ours} infill. For {asked}, slice the plate in Bambu Studio (export_bambu_project); or choose grid, rectilinear, concentric or gyroid (set_process infill_pattern) to make this a choice"
+        ));
+    }
+    if !native_infill(&asked) || infill_of(&asked) != infill {
+        cfg.insert("sparse_infill_pattern", ours.to_string());
+    }
+    cfg.insert("wall_generator", if walls == WallGenerator::Arachne { "arachne" } else { "classic" }.to_string());
 }
 
 /// Bambu's "auto brim": a brim for tall parts on small footprints.
@@ -1141,5 +1194,59 @@ fn orca_vars(c: &mut Context, h: &BambuHooks, min: [f64; 2], max: [f64; 2]) {
     put("timestamp", Value::Str(format!("{year}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")));
     for (k, v) in [("year", year), ("month", month), ("day", day), ("hour", hour), ("minute", minute), ("second", second)] {
         put(k, Value::Int(v));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// F-54: an infill only3d's slicer doesn't have is said in the slice's warnings, and the
+    /// job's config names what the G-code prints. Gyroid and Arachne print as asked.
+    #[test]
+    fn unsupported_settings_are_said_and_not_claimed() {
+        let mut cfg = Config::new();
+        cfg.insert("sparse_infill_pattern", "lightning".to_string());
+        let mut notes = Vec::new();
+        settings_as_printed(&mut cfg, infill_of("lightning"), WallGenerator::Classic, true, &mut notes);
+        assert_eq!(cfg.get_str("sparse_infill_pattern"), Some("grid"));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("lightning infill") && notes[0].contains("prints grid infill"), "{}", notes[0]);
+
+        // what only3d prints as asked: nothing to say, nothing rewritten
+        for (name, bambu) in [("zig-zag", true), ("rectilinear", false), ("grid", true), ("concentric", true), ("gyroid", true)] {
+            for walls in ["classic", "arachne"] {
+                let mut cfg = Config::new();
+                cfg.insert("sparse_infill_pattern", name.to_string());
+                cfg.insert("wall_generator", walls.to_string());
+                let mut notes = Vec::new();
+                let g = if walls == "arachne" { WallGenerator::Arachne } else { WallGenerator::Classic };
+                settings_as_printed(&mut cfg, infill_of(name), g, bambu, &mut notes);
+                assert!(notes.is_empty(), "{name}: {notes:?}");
+                assert_eq!(cfg.get_str("sparse_infill_pattern"), Some(name));
+                assert_eq!(cfg.get_str("wall_generator"), Some(walls));
+            }
+        }
+
+        // a pattern or wall generator chosen with set_process replaces the preset's, without a
+        // warning
+        let mut cfg = Config::new();
+        cfg.insert("sparse_infill_pattern", "gyroid".to_string());
+        cfg.insert("wall_generator", "classic".to_string());
+        let mut notes = Vec::new();
+        settings_as_printed(&mut cfg, InfillPattern::Concentric, WallGenerator::Arachne, true, &mut notes);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(cfg.get_str("sparse_infill_pattern"), Some("concentric"));
+        assert_eq!(cfg.get_str("wall_generator"), Some("arachne"));
+    }
+
+    #[test]
+    fn bead_limits_follow_the_nozzle() {
+        let mut cfg = Config::new();
+        assert!((of_nozzle(&cfg, "min_bead_width", 0, 0.4, 0.85) - 0.34).abs() < 1e-9);
+        cfg.insert("min_bead_width", "50%".to_string());
+        assert!((of_nozzle(&cfg, "min_bead_width", 0, 0.6, 0.85) - 0.3).abs() < 1e-9);
+        cfg.insert("min_feature_size", "0.2".to_string());
+        assert!((of_nozzle(&cfg, "min_feature_size", 0, 0.4, 0.25) - 0.2).abs() < 1e-9);
     }
 }

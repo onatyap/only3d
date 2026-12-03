@@ -98,6 +98,15 @@ here.
 | F-52 | feature | No way to see where the seam lands | Checking that `seam: rear` put the outer-wall starts in a 1.2 mm groove at +Y meant parsing G-code by hand. Proposal: `slice` or `check` reports seam positions (angle or x, y per layer, or a summary) | M |
 | F-53 | ux | Duplicating a plate gives copies ids that differ only in case | `plate {action: duplicate}` copied `shade_A` as `shade_a`: easy to mix up for agents, and for file names on a case-insensitive disk. Settings and overrides were copied correctly. Proposal: suffix copies (`shade_A_2`) or ask for an id | S |
 
+### Agent use on a real project (2026-12-03)
+
+Reported by an agent printing a lantern over MCP.
+
+| ID | Type | Friction | What we know / proposal | Size |
+|---|---|---|---|---|
+| F-54 | bug | ✅ The lantern's slice claimed gyroid infill and Arachne walls; only3d printed neither | The process preset asked for both; only3d silently printed grid and classic walls and copied the preset's values into the G-code config. Fixed 2026-12-03: gyroid infill and Arachne walls are native (checked against Bambu Studio 2.09: gyroid 6.83 g vs 6.90 g, Arachne 1.97 g vs 1.99 g); patterns still missing (cubic, lightning…) warn and the config names what was printed | M–L |
+| F-55 | bug | ✅ The user approved plate 2, then the printer refused the start | The printer was in cloud mode (or Developer Mode off), so it refuses unsigned commands and raises `0500_0500_0001_0007`, which had no text. Fixed 2026-12-03: the code has its text; while it shows, the preflight fails before approval; a refused or unanswered start returns `printer_auth_required`, records no print; the print dialog offers Open in Bambu Studio (only3d's slice) and per-model LAN Only + Developer Mode steps with a check (`printer_lan_mode`, docs/lan-only.md). Still open: knowing the mode before the very first start (SSDP's `DevConnect`, slow and blocked while Bambu Studio holds the port), and checking the menu paths on models other than the H2D | S–M |
+
 ## The 80/20 capabilities (benchmark)
 
 | ID | Capability | Status today | Related frictions |

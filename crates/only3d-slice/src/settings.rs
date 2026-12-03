@@ -14,6 +14,19 @@ pub enum InfillPattern {
     Rectilinear,
     /// Concentric rings following the walls.
     Concentric,
+    /// Waves that change with height (a gyroid surface): about as strong every way, and the
+    /// usual choice where the infill shows through.
+    Gyroid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WallGenerator {
+    /// Loops of one width at fixed insets (Bambu's default).
+    #[default]
+    Classic,
+    /// Walls whose width varies to fill thin parts and the gaps between walls.
+    Arachne,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
@@ -147,6 +160,11 @@ pub struct SliceSettings {
     pub infill_wall_overlap: f64,
     pub seam: SeamPosition,
     pub wall_order: WallOrder,
+    pub wall_generator: WallGenerator,
+    /// Arachne: the narrowest line printed (mm); thinner parts are printed this wide.
+    pub min_bead_width: f64,
+    /// Arachne: parts thinner than this are left out (mm).
+    pub min_feature_size: f64,
     /// Brim width (mm) around the first layer; 0 = none.
     pub brim_width: f64,
     pub brim_gap: f64,
@@ -295,6 +313,9 @@ impl Default for SliceSettings {
             infill_wall_overlap: 0.15,
             seam: SeamPosition::Rear,
             wall_order: WallOrder::InnerOuter,
+            wall_generator: WallGenerator::Classic,
+            min_bead_width: 0.34,
+            min_feature_size: 0.1,
             brim_width: 0.0,
             brim_gap: 0.1,
             skirt_loops: 0,
@@ -387,6 +408,9 @@ pub const PER_OBJECT: &[&str] = &[
     "infill_wall_overlap",
     "seam",
     "wall_order",
+    "wall_generator",
+    "min_bead_width",
+    "min_feature_size",
     "brim_width",
     "brim_gap",
     "ironing",
@@ -427,6 +451,7 @@ pub fn bambu_alias(key: &str) -> Option<&'static str> {
         "enable_support" | "support_enable" => "support",
         "support_threshold_angle" => "support_angle",
         "seam_position" => "seam",
+        "wall_generator_type" => "wall_generator",
         "ironing_type" => "ironing (true/false)",
         "initial_layer_print_height" => "first_layer_height",
         "initial_layer_speed" => "first_layer_speed",
@@ -465,7 +490,7 @@ impl SliceSettings {
 
     pub fn validate(&self) -> Result<(), String> {
         let n = self.nozzle_diameter;
-        let checks: [(bool, String); 9] = [
+        let checks: [(bool, String); 11] = [
             (self.layer_height > 0.0 && self.layer_height <= n + 1e-9, format!("layer_height {} must be in (0, {n}] for a {n} mm nozzle", self.layer_height)),
             (self.first_layer_height > 0.0 && self.first_layer_height <= n + 1e-9, format!("first_layer_height {} out of range", self.first_layer_height)),
             (self.infill_density >= 0.0 && self.infill_density <= 1.0, format!("infill_density {} must be a fraction 0..1 (e.g. 0.15 for 15%)", self.infill_density)),
@@ -475,6 +500,8 @@ impl SliceSettings {
             (self.extruder <= 1, format!("extruder must be 0 (left) or 1 (right), got {}", self.extruder)),
             (self.fuzzy_skin_thickness >= 0.0 && self.fuzzy_skin_thickness <= 1.0, format!("fuzzy_skin_thickness {} must be in 0..1 mm", self.fuzzy_skin_thickness)),
             (self.fuzzy_skin_point_distance >= 0.1 && self.fuzzy_skin_point_distance <= 5.0, format!("fuzzy_skin_point_distance {} must be in 0.1..5 mm", self.fuzzy_skin_point_distance)),
+            (self.min_bead_width >= 0.1 && self.min_bead_width <= 2.0 * n, format!("min_bead_width {} must be in 0.1..{} mm for a {n} mm nozzle", self.min_bead_width, 2.0 * n)),
+            (self.min_feature_size >= 0.0 && self.min_feature_size <= n, format!("min_feature_size {} must be in 0..{n} mm", self.min_feature_size)),
         ];
         for (ok, msg) in checks {
             if !ok {
@@ -567,11 +594,14 @@ pub fn catalog() -> Vec<SettingInfo> {
         s("inner_wall_width", "Inner wall line width", "quality", "number", "mm", 0.3, 0.8, 0.01, "", true),
         s("first_layer_width", "First layer line width", "quality", "number", "mm", 0.3, 0.8, 0.01, "Wider first-layer lines stick better.", true),
         s("wall_loops", "Wall loops", "walls", "integer", "", 1.0, 12.0, 1.0, "Number of perimeters. More walls = stronger and more watertight.", false),
+        opts(s("wall_generator", "Wall generator", "walls", "enum", "", 0.0, 0.0, 0.0, "classic: loops of one width. arachne: walls whose width varies, so thin parts and the gaps between walls are filled (best for text, thin fins and lettering).", false), vec!["classic", "arachne"]),
+        s("min_bead_width", "Minimum wall width (Arachne)", "walls", "number", "mm", 0.1, 1.0, 0.01, "The narrowest line Arachne prints; thinner parts are printed this wide.", true),
+        s("min_feature_size", "Minimum feature size (Arachne)", "walls", "number", "mm", 0.0, 1.0, 0.01, "Parts thinner than this are left out.", true),
         opts(s("wall_order", "Wall order", "walls", "enum", "", 0.0, 0.0, 0.0, "inner_outer gives cleaner overhangs; outer_inner gives better dimensional accuracy.", true), vec!["inner_outer", "outer_inner"]),
         s("top_layers", "Top solid layers", "walls", "integer", "", 0.0, 20.0, 1.0, "Solid layers closing the top. Raise for smoother tops over sparse infill.", false),
         s("bottom_layers", "Bottom solid layers", "walls", "integer", "", 0.0, 20.0, 1.0, "Solid layers at the bottom.", false),
         pct(s("infill_density", "Sparse infill density", "infill", "number", "%", 0.0, 1.0, 0.01, "How much of the inside is filled (15% is standard; 25–40% for functional parts).", false)),
-        opts(s("infill_pattern", "Infill pattern", "infill", "enum", "", 0.0, 0.0, 0.0, "grid: strong in two directions; rectilinear: fast; concentric: follows the walls.", false), vec!["grid", "rectilinear", "concentric"]),
+        opts(s("infill_pattern", "Infill pattern", "infill", "enum", "", 0.0, 0.0, 0.0, "grid: strong in two directions; rectilinear: fast; concentric: follows the walls; gyroid: waves that change with height, about as strong every way (looks best through translucent parts).", false), vec!["grid", "rectilinear", "concentric", "gyroid"]),
         s("infill_angle", "Infill angle", "infill", "number", "°", 0.0, 180.0, 5.0, "Direction of infill lines.", true),
         pct(s("infill_wall_overlap", "Infill/wall overlap", "infill", "number", "%", 0.0, 0.5, 0.01, "How far infill reaches into the walls (bonding).", true)),
         s("infill_width", "Infill line width", "infill", "number", "mm", 0.3, 0.8, 0.01, "", true),

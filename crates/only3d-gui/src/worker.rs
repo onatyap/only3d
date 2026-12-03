@@ -72,6 +72,10 @@ pub enum Kind {
     ExportPreview(u64),
     /// An export from the panel: toast, and show the file in Finder when true.
     Exported(bool),
+    /// `update` with install: true, from the status bar's update panel.
+    Update,
+    /// `printer_lan_mode` check from the print dialog's LAN Only steps.
+    LanCheck,
 }
 
 pub type ReadFn = Box<dyn FnOnce(&mut Studio) -> Result<ToolOutput, ToolError> + Send>;

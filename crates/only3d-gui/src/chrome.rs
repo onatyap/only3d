@@ -253,10 +253,10 @@ impl App {
                         theme::dot_chip(ui, "agent link off", p.placeholder);
                     }
                 }
-                let newer = self.update.as_ref().and_then(|s| s.lock().ok().and_then(|g| g.clone()));
-                if let Some(n) = newer {
-                    if theme::dot_chip(ui, &format!("only3d {} is out", n.version), p.accent).on_hover_text("A newer version: click to open its download page").clicked() {
-                        crate::os::open(&n.url);
+                self.update.poll();
+                if let Some(text) = self.update.chip() {
+                    if theme::dot_chip(ui, &text, p.accent).on_hover_text("A newer only3d: click for what's new and to update").clicked() {
+                        self.update.open = !self.update.open;
                     }
                 }
                 let (dot, txt) = self.printer_chip();
@@ -739,11 +739,98 @@ impl App {
         self.welcome_ui(ctx);
         self.approvals.ui(ctx);
         self.leave_prompt_ui(ctx);
+        self.update_panel(ctx);
     }
 
     /// Closing, New or Open with unsaved changes (`App::leave`): Save / Don't Save / Cancel,
     /// laid out the platform's way. macOS keeps Don't Save apart on the left and Save last;
     /// Windows and Linux lead with Save. Enter saves, Esc cancels; a click outside does nothing.
+    /// Under the status bar's update chip: what's new and Update now, or Restart once installed.
+    /// It opens only when the chip is clicked.
+    fn update_panel(&mut self, ctx: &egui::Context) {
+        use crate::update::News;
+        if !self.update.open {
+            return;
+        }
+        let Some(news) = self.update.news.clone() else {
+            self.update.open = false;
+            return;
+        };
+        let p = pal();
+        let mut open = true;
+        egui::Window::new("only3d update")
+            .id(egui::Id::unique("o3d_update_panel"))
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -34.0))
+            .frame(Self::modal_frame())
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                egui::Frame::new().inner_margin(Margin::same(14)).show(ui, |ui| match &news {
+                    News::Newer(r) => {
+                        ui.label(RichText::new(format!("only3d {} is out", r.version)).family(theme::medium()).size(14.0));
+                        ui.label(RichText::new(format!("You have {}.", only3d_studio::update::current())).size(12.0).color(p.muted));
+                        if !r.changes.is_empty() {
+                            ui.add_space(8.0);
+                            for c in &r.changes {
+                                ui.add(egui::Label::new(RichText::new(format!("• {c}")).size(12.5)).wrap());
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if self.update.busy {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("Downloading and installing…").size(12.5));
+                            });
+                        } else {
+                            ui.add(egui::Label::new(RichText::new("Update now downloads it from GitHub, checks it against the release's checksums and installs it. Your projects, presets and settings stay.").size(11.5).color(p.placeholder)).wrap());
+                        }
+                        if let Some(e) = &self.update.error {
+                            ui.add_space(6.0);
+                            ui.add(egui::Label::new(RichText::new(e).size(12.0).color(p.error)).wrap());
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(!self.update.busy, |ui| {
+                                if ui.add(theme::primary_button("Update now")).clicked() {
+                                    self.update.busy = true;
+                                    self.update.error = None;
+                                    self.worker.call("update", json!({ "install": true }), Kind::Update);
+                                }
+                                if ui.button("Release notes").clicked() {
+                                    crate::os::open(&r.url);
+                                }
+                                if ui.button("Skip this version").clicked() {
+                                    self.update.skip();
+                                }
+                            });
+                            if ui.button("Later").clicked() {
+                                open = false;
+                            }
+                        });
+                    }
+                    News::Restart(v) => {
+                        ui.label(RichText::new(format!("only3d {v} is installed")).family(theme::medium()).size(14.0));
+                        ui.add(egui::Label::new(RichText::new("Restart only3d to use it. Agents connected to only3d pick it up when they restart their connection.").size(12.0).color(p.muted)).wrap());
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(theme::primary_button("Restart now")).clicked() {
+                                open = false;
+                                self.leave(crate::app::Leave::Restart);
+                            }
+                            if ui.button("Later").clicked() {
+                                open = false;
+                            }
+                        });
+                    }
+                });
+            });
+        if !open {
+            self.update.open = false;
+        }
+    }
+
     fn leave_prompt_ui(&mut self, ctx: &egui::Context) {
         #[derive(Clone, Copy)]
         enum Pick {
@@ -1064,7 +1151,9 @@ impl App {
                 ui.label(RichText::new("Optional: an ntfy topic URL gets \"Print finished: <job>\" so your phone hears about it. Leave empty to send nothing.").size(11.0).color(p.placeholder));
                 ui.add_space(10.0);
                 theme::section_label(ui, "Updates");
-                theme::checkbox(ui, &mut self.cfg.check_updates, "Check for a newer only3d once a day");
+                if theme::checkbox(ui, &mut self.cfg.check_updates, "Check for a newer only3d once a day").changed() {
+                    only3d_studio::update::set_checking(self.cfg.check_updates);
+                }
                 ui.label(RichText::new("Asks GitHub for the latest release; nothing about you or your projects is sent. A newer version shows in the status bar.").size(11.0).color(p.placeholder));
                 ui.add_space(10.0);
                 theme::section_label(ui, "Moving and sizing");
@@ -1405,6 +1494,10 @@ impl App {
 
     pub fn print_modal_ui(&mut self, ctx: &egui::Context) {
         let preview = self.print_preview;
+        // for the LAN Only steps: the printer's model, and where Bambu Studio's copy goes
+        let lan_guide = only3d_studio::lan_mode::guide(Some(&self.snap.project.printer.machine));
+        let export_to = only3d_studio::config_dir().join("exports").join(format!("{}.gcode.3mf", self.project_name().trim_end_matches(".only3d.json").replace(['/', '\\', ':'], "_")));
+        let (mut open_bambu, mut lan_check) = (false, false);
         let Some(stage) = self.print_modal.as_mut() else { return };
         let p = pal();
         let mut close = false;
@@ -1461,6 +1554,42 @@ impl App {
                             close = true;
                         }
                     }
+                    PrintStage::LanMode { why, check } => {
+                        let g = &lan_guide;
+                        ui.label(RichText::new("The printer doesn't accept prints from only3d").strong().color(p.error));
+                        ui.add(egui::Label::new(RichText::new(why.as_str()).size(12.0).color(p.muted)).wrap());
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Print it from Bambu Studio").strong());
+                        ui.add(egui::Label::new(RichText::new("Nothing changes on the printer. Bambu Studio opens this plate sliced as only3d sliced it; press Print plate there.").size(12.5)).wrap());
+                        if ui.add(theme::primary_button("Open in Bambu Studio")).clicked() {
+                            open_bambu = true;
+                            close = true;
+                        }
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(format!("Or let only3d print on the {}", g.model)).strong());
+                        for (n, step) in g.steps.iter().enumerate() {
+                            ui.add(egui::Label::new(RichText::new(format!("{}. {step}", n + 1)).size(12.5)).wrap());
+                        }
+                        ui.add_space(4.0);
+                        for t in &g.trade_offs {
+                            ui.add(egui::Label::new(RichText::new(format!("• {t}")).size(11.5).color(p.muted)).wrap());
+                        }
+                        if let Some(c) = check {
+                            ui.add_space(6.0);
+                            egui::Frame::new().fill(p.elevated).corner_radius(4).inner_margin(8).show(ui, |ui| {
+                                ui.add(egui::Label::new(RichText::new(c.as_str()).size(12.0)).wrap());
+                            });
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("I've turned them on: check").clicked() {
+                                lan_check = true;
+                            }
+                            if ui.button("Close").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
                     PrintStage::SendFailed(text) => {
                         ui.label(RichText::new("The print was not started").strong().color(p.error));
                         ui.label(RichText::new(text.as_str()).size(12.5));
@@ -1478,6 +1607,13 @@ impl App {
         if let Some(on) = timelapse {
             // the next print starts with the same choice
             self.cfg.record_timelapse = on;
+        }
+        if open_bambu {
+            // the plate as only3d sliced it, for Bambu Studio's Print plate
+            self.worker.call("export", json!({ "path": export_to.to_string_lossy(), "open": true }), Kind::Report);
+        }
+        if lan_check {
+            self.worker.call("printer_lan_mode", json!({ "check": true }), Kind::LanCheck);
         }
         if let Some(t) = recheck {
             // the checklist for the picked trays (no confirm: nothing is sent)

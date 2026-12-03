@@ -16,3 +16,5 @@ i_overlay.workspace = true
 zip.workspace = true
 md-5.workspace = true
 schemars.workspace = true
+# constrained Delaunay triangulation for Arachne's centre lines
+spade = "2.15"

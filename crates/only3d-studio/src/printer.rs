@@ -75,7 +75,14 @@ pub(crate) fn bambu_err(e: only3d_bambu::Error) -> ToolError {
 
 /// Bambu's 2025 firmware answers unsigned control commands with this in cloud mode.
 pub const SIGNED_COMMANDS_CODE: &str = "84033543";
-pub const SIGNED_COMMANDS_HINT: &str = "The printer only accepts signed print commands in cloud mode (Bambu's authorization system): lights and status work, but G-code, speed, pause/stop and print start are rejected. For full control from only3d, switch the printer to LAN-only mode and turn on Developer Mode (printer Settings → Network). Bambu Studio and Handy keep working over LAN, but cloud features (remote access) stop.";
+/// The alert the printer raises when it refuses such a command (a print start included). Bambu's
+/// code list has no text for it; only3d established its meaning on the H2D (2026-11-15).
+pub const SIGNED_COMMANDS_HMS: &str = "0500_0500_0001_0007";
+/// What to do when the printer refuses only3d's commands as unsigned: the two ways, with the
+/// LAN Only and Developer Mode steps for `model` ("Bambu Lab H2D"; any model's when unknown).
+pub fn signed_hint(model: Option<&str>) -> String {
+    crate::lan_mode::guide(model).hint()
+}
 
 /// The other maker's printer `name` names (or the default is), if it is one.
 fn pick_host(book: &PrinterBook, name: Option<&str>) -> Option<crate::hostprint::HostPrinter> {
@@ -220,9 +227,20 @@ pub fn alert_text(id: &str) -> String {
     describe_code(hms_db(), id)
 }
 
+/// Texts only3d knows for codes Bambu's list leaves without one.
+fn known_text(id: &str) -> Option<&'static str> {
+    match id.to_ascii_uppercase().as_str() {
+        SIGNED_COMMANDS_HMS => Some(
+            "The printer refused a command from an app other than Bambu's (only3d's print start, pause, stop or G-code): in cloud mode, or LAN-only mode without Developer Mode, it accepts only commands signed by Bambu's apps. Turn on LAN-only mode and Developer Mode (printer Settings → Network), or print from Bambu Studio.",
+        ),
+        _ => None,
+    }
+}
+
 fn describe_code(db: &std::collections::HashMap<String, String>, id: &str) -> String {
     match db.get(&id.replace('_', "").to_ascii_uppercase()) {
         Some(t) => t.clone(),
+        None if known_text(id).is_some() => known_text(id).unwrap_or_default().to_string(),
         None if db.is_empty() => "no description here (install Bambu Studio for the code texts, or look the code up on wiki.bambulab.com)".into(),
         None => "no description: Bambu's code list has no text for it (look it up on wiki.bambulab.com)".into(),
     }
@@ -341,6 +359,63 @@ pub fn status_text(name: &str, st: &PrinterStatus) -> String {
 }
 
 // ------------------------------------------------------------------------------------------
+
+#[derive(Deserialize, JsonSchema)]
+pub struct LanModeIn {
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Another model's steps ("P1S").
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Once the user changed it: connect again and report.
+    #[serde(default)]
+    pub check: bool,
+}
+
+/// The steps that let only3d start prints on a Bambu printer (LAN Only, then Developer Mode),
+/// for its model; with `check`, whether that took (F-55).
+fn t_lan_mode(s: &mut Studio, i: LanModeIn) -> Result<ToolOutput, ToolError> {
+    let book = load_book();
+    let cfg = if i.model.is_some() { None } else { pick(&book, i.name.as_deref()).ok() };
+    let model: Option<String> = i.model.clone().or_else(|| {
+        s.printer.as_ref().filter(|p| cfg.as_ref().is_some_and(|c| c.serial == p.cfg.serial)).and_then(|p| p.client.model_info()).map(|m| m.name.to_string())
+    }).or_else(|| cfg.as_ref().and_then(|c| c.model_info()).map(|m| m.name.to_string()));
+    let g = crate::lan_mode::guide(model.as_deref());
+    if !i.check {
+        return Ok(ToolOutput::text(g.text()).with_data(serde_json::to_value(&g).unwrap_or(Value::Null)));
+    }
+    let Some(cfg) = cfg else {
+        return Err(ToolError::new("no_printer", "no printer to check", "printer_add it first, or pass name"));
+    };
+    // a new connection: switching modes restarts the printer's network, and may change its code
+    s.printer = None;
+    let ps = session(s, Some(&cfg.name)).map_err(|mut e| {
+        if e.code == "auth_failed" {
+            e.hint = format!("The access code may have changed when LAN Only Mode was turned on: read it on the printer ({}) and call printer_add with name '{}' and the new access_code.", g.steps.first().cloned().unwrap_or_default(), cfg.name);
+        }
+        e
+    })?;
+    let st = ps.client.status();
+    let alert = st.hms.iter().any(|h| h.id.eq_ignore_ascii_case(SIGNED_COMMANDS_HMS));
+    // what the printer announces on the network, if it does within a few seconds
+    let mode = only3d_bambu::discover(Duration::from_secs(4)).ok().and_then(|l| l.into_iter().find(|d| d.serial == cfg.serial)).and_then(|d| d.connect_mode);
+    let mut lines = vec![format!("Connected to '{}' ({}).", cfg.name, st.gcode_state)];
+    match mode.as_deref() {
+        Some("cloud") => lines.push("It still announces cloud mode: LAN Only Mode is off, so print starts from only3d will be refused.".into()),
+        Some("lan") => lines.push("It announces LAN Only mode.".into()),
+        _ => lines.push("It didn't announce its mode in time (Bambu Studio may hold the port), so LAN Only can't be confirmed from here.".into()),
+    }
+    if alert {
+        lines.push(format!("The refusal alert {SIGNED_COMMANDS_HMS} is still on its screen: clear it there (it stays from the last refused command)."));
+    }
+    let ready = mode.as_deref() != Some("cloud") && !alert;
+    lines.push(if ready {
+        "Developer Mode can't be read from the printer: the next print start shows it (print without confirm first, then with). If it's refused again, Developer Mode is still off.".into()
+    } else {
+        format!("Not ready yet. {}", g.steps.join(" "))
+    });
+    Ok(ToolOutput::text(lines.join("\n")).with_data(json!({"connected": true, "lan_only": mode.as_deref().map(|m| m == "lan"), "alert": alert, "ready": ready, "guide": g})))
+}
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DiscoverIn {
@@ -643,7 +718,7 @@ fn t_control(s: &mut Studio, i: ControlIn) -> Result<ToolOutput, ToolError> {
             if failed || body.get("err_code").and_then(|e| e.as_i64()).is_some_and(|c| c != 0) {
                 let code = body.get("err_code").and_then(|e| e.as_i64()).unwrap_or(0);
                 return Err(if code.to_string() == SIGNED_COMMANDS_CODE {
-                    ToolError::new("printer_auth_required", format!("{:?} rejected: {reason}", i.action), SIGNED_COMMANDS_HINT)
+                    ToolError::new("printer_auth_required", format!("{:?} rejected: the printer accepts only commands signed by Bambu's apps (cloud mode, or Developer Mode off): {reason}", i.action), signed_hint(ps.client.model_info().map(|m| m.name)))
                 } else {
                     ToolError::new("command_rejected", format!("{:?} rejected: {reason} (code {code})", i.action), "check the printer screen")
                 });
@@ -803,6 +878,19 @@ fn already_started(last: Option<&Started>, printer: &str, gcode: &str, job: &str
         message,
         "don't start it twice: follow it with printer_status (print_history has the record). Start another copy only after this one has ended, if the user asks for one",
     ))
+}
+
+/// The printer refused the start as an unsigned command (F-55): nothing prints, and the error
+/// says so plainly, with the two ways to print.
+fn unsigned_start_refused(remote: &str, reason: &str, model: Option<&str>) -> ToolError {
+    ToolError::new(
+        "printer_auth_required",
+        format!(
+            "not printing: the printer refused the start command{} and stays idle (alert {SIGNED_COMMANDS_HMS}). It accepts only commands signed by Bambu's own apps: it is in cloud mode, or Developer Mode is off. {remote} was uploaded to its storage; nothing else changed, no print was recorded and no filament was charged",
+            if reason.is_empty() { String::new() } else { format!(" ({reason})") }
+        ),
+        format!("Don't call print again until the user has chosen. {}", signed_hint(model)),
+    )
 }
 
 /// `print` on another maker's printer: the same preflight (a current slice with the printer's
@@ -984,9 +1072,19 @@ fn t_print(s: &mut Studio, i: PrintIn) -> Result<ToolOutput, ToolError> {
     if st.sdcard == Some(false) {
         checklist.push((false, "no storage in the printer: plug a USB flash drive into the H2D's top port (microSD on X1/P1/A1); LAN uploads need it, cloud jobs use internal storage".into()));
     }
-    let blocking = |h: &&only3d_bambu::HmsError| h.severity.eq_ignore_ascii_case("fatal") || h.severity.eq_ignore_ascii_case("serious");
+    // F-55: the printer refused one of only3d's commands as unsigned (cloud mode, or Developer
+    // Mode off): a start would be refused too, so nobody is asked to approve it
+    let signed_only = |h: &only3d_bambu::HmsError| h.id.eq_ignore_ascii_case(SIGNED_COMMANDS_HMS);
+    let blocking = |h: &&only3d_bambu::HmsError| h.severity.eq_ignore_ascii_case("fatal") || h.severity.eq_ignore_ascii_case("serious") || signed_only(h);
     for h in st.hms.iter().filter(blocking) {
-        checklist.push((false, format!("printer error {} ({}, {}): {}. Fix it and clear it on the printer's screen, then call print again", h.id, h.severity, h.module, alert_text(&h.id).trim_end_matches('.'))));
+        checklist.push((
+            false,
+            if signed_only(h) {
+                format!("the printer refuses print starts from only3d (alert {}): it accepts only Bambu's signed commands in cloud mode, or with Developer Mode off. {}", h.id, signed_hint(model.as_deref()))
+            } else {
+                format!("printer error {} ({}, {}): {}. Fix it and clear it on the printer's screen, then call print again", h.id, h.severity, h.module, alert_text(&h.id).trim_end_matches('.'))
+            },
+        ));
     }
     let notices: Vec<String> = st.hms.iter().filter(|h| !blocking(h)).map(|h| format!("{} ({}): {}", h.id, h.severity, alert_text(&h.id))).collect();
     // 3. filament: each project filament's tray, what is on it, the nozzle it feeds and enough of
@@ -1138,13 +1236,24 @@ fn t_print(s: &mut Studio, i: PrintIn) -> Result<ToolOutput, ToolError> {
     job.bed_leveling = if i.bed_leveling.unwrap_or(true) { Calibration::On } else { Calibration::Off };
     job.subtask_name = Some(s_name(s));
     let ps = s.printer.as_ref().unwrap();
+    let had_alert = st.hms.iter().any(|h| h.id.eq_ignore_ascii_case(SIGNED_COMMANDS_HMS));
     let ack = only3d_bambu::start_print(&ps.client, &job).map_err(|e| {
+        if let only3d_bambu::Error::PrintRejected { err_code: Some(c), reason, .. } = &e {
+            if c.to_string() == SIGNED_COMMANDS_CODE {
+                return unsigned_start_refused(&up.remote_name, reason, model.as_deref());
+            }
+        }
         let mut t = bambu_err(e);
         if t.code == "print_rejected" || t.code == "auth_failed" {
             t.hint = format!("{} On current H2D firmware, third-party print starts need LAN-only mode with Developer Mode enabled (printer Settings → Network). Until then, open the exported .gcode.3mf in Bambu Studio and print from there.", t.hint);
         }
         t
     })?;
+    // F-55: a printer that won't take unsigned commands may not answer the start at all, only
+    // raise its alert: that is a refusal, not a print on its way
+    if !ack.acknowledged && !had_alert && ps.client.status().hms.iter().any(|h| h.id.eq_ignore_ascii_case(SIGNED_COMMANDS_HMS)) {
+        return Err(unsigned_start_refused(&up.remote_name, "", model.as_deref()));
+    }
     let mut started = Started { printer, gcode, at: std::time::Instant::now(), before: (st.gcode_state.as_str().to_string(), st.subtask_name.clone()), record: None };
     s.last_start = Some(started.clone());
     // inventory: a traceable print record (project version, objects, spools) charging the spool
@@ -1484,13 +1593,13 @@ fn t_set(s: &mut Studio, i: SetIn) -> Result<ToolOutput, ToolError> {
         return Err(ToolError::new("nothing_to_set", "no setting given", "pass speed, light, bed_temp, nozzle_temp or a fan"));
     }
     if done.iter().all(|d| d.contains(SIGNED_COMMANDS_CODE)) {
-        return Err(ToolError::new("printer_auth_required", format!("the printer rejected: {}", done.join(", ")), SIGNED_COMMANDS_HINT));
+        return Err(ToolError::new("printer_auth_required", format!("the printer rejected: {} (it accepts only commands signed by Bambu's apps: cloud mode, or Developer Mode off)", done.join(", ")), signed_hint(ps.client.model_info().map(|m| m.name))));
     }
     std::thread::sleep(Duration::from_millis(1500));
     let st = ps.client.status();
     let mut text = format!("Sent: {}.\n{}", done.join(", "), status_text(&ps.cfg.name, &st));
     if done.iter().any(|d| d.contains(SIGNED_COMMANDS_CODE)) {
-        text.push_str(&format!("\nNote: {SIGNED_COMMANDS_HINT}"));
+        text.push_str(&format!("\nNote: some of it was refused as unsigned. {}", signed_hint(ps.client.model_info().map(|m| m.name))));
     }
     Ok(ToolOutput::text(text))
 }
@@ -1900,6 +2009,7 @@ fn sanitize(n: &str) -> String {
 }
 
 pub fn register(r: &mut Registry) {
+    r.add(def::<LanModeIn>("printer_lan_mode", "LAN Only and Developer Mode", "Steps to let only3d start prints on a Bambu printer (LAN Only, then Developer Mode), for its model.", false, false, t_lan_mode));
     r.add(def::<DiscoverIn>("printer_discover", "Discover printers", "Find Bambu printers on the LAN (no credentials): IP, serial, model, LAN/cloud mode.", false, true, t_discover));
     r.add(def::<AddPrinterIn>("printer_add", "Add printer", "Save a printer (~/.only3d/printers.json, mode 600): a Bambu's IP, serial and access code, or another maker's URL, API kind and key.", false, true, t_add));
     r.add(def::<crate::tools::Empty>("printer_list", "List printers", "Printers configured in only3d.", false, false, t_list));
@@ -1963,6 +2073,9 @@ mod tests {
         db.insert("07008011".to_string(), "AMS filament ran out.".to_string());
         assert_eq!(describe_code(&db, "0700_8011"), "AMS filament ran out.");
         assert!(describe_code(&db, "0500_0200_0003_000A").starts_with("no description: Bambu's code list has no text"));
+        // F-55: a code only3d knows, with or without Bambu's list
+        assert!(describe_code(&db, "0500_0500_0001_0007").contains("Developer Mode"));
+        assert!(describe_code(&std::collections::HashMap::new(), "0500_0500_0001_0007").contains("refused a command"));
     }
 
     /// F-28: an alert already standing doesn't end a wait; a new one, or a new print error, does.

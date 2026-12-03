@@ -20,7 +20,7 @@ use only3d_bambu::{AmsTray, AmsUnit, Command, PrinterStatus};
 use only3d_profiles::{Config, ListFilter, PresetKind, ProfileStore, BAMBU_VENDOR};
 use serde_json::{json, Value};
 
-use crate::printer::{PrinterSession, SIGNED_COMMANDS_CODE, SIGNED_COMMANDS_HINT};
+use crate::printer::{signed_hint, PrinterSession, SIGNED_COMMANDS_CODE};
 use crate::tools::{ToolError, ToolOutput};
 
 /// Drying time Bambu Studio accepts (`AMS_DRY_MIN_HOUR`, `AMS_DRY_MAX_HOUR`).
@@ -352,7 +352,7 @@ fn verdict(reply: Result<Value, only3d_bambu::Error>) -> Result<String, ToolErro
     let reason = body.get("reason").and_then(Value::as_str).unwrap_or("");
     let code = body.get("err_code").and_then(|c| c.as_i64().map(|n| n.to_string()).or_else(|| c.as_str().map(str::to_string))).filter(|c| c != "0" && !c.is_empty());
     if code.as_deref() == Some(SIGNED_COMMANDS_CODE) {
-        return Err(ToolError::new("printer_auth_required", "the printer refused the command: it only accepts signed commands in cloud mode", SIGNED_COMMANDS_HINT));
+        return Err(ToolError::new("printer_auth_required", "the printer refused the command: it accepts only commands signed by Bambu's apps (cloud mode, or Developer Mode off)", signed_hint(None)));
     }
     if result == "fail" || result == "failed" || code.is_some() {
         let why = [Some(reason.to_string()).filter(|r| !r.is_empty()), code.map(|c| format!("code {c}"))].into_iter().flatten().collect::<Vec<_>>().join(", ");

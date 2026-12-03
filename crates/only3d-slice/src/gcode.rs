@@ -394,8 +394,13 @@ impl<'a> Emitter<'a> {
         let v = (path.speed * speed_scale).max(s.min_print_speed.min(path.speed));
         let e_per_mm = SliceSettings::bead_area(path.width, h) * path.flow * s.flow_ratio / s.filament_area();
         let mut pts = path.pts.clone();
+        // a line whose width varies (Arachne): each segment at the mean of its ends' widths
+        let mut widths = if path.widths.len() == path.pts.len() { path.widths.clone() } else { Vec::new() };
         if path.closed {
             pts.push(pts[0]);
+            if let Some(w) = widths.first().copied() {
+                widths.push(w);
+            }
         }
         let feed = (v * 60.0).round();
         if (feed - self.feed).abs() > 0.5 {
@@ -414,7 +419,13 @@ impl<'a> Emitter<'a> {
             let v1 = if i + 1 < n { junction(v, a, b, pts[i + 1]) } else { JERK.min(v) };
             let t = move_time(d, v, acc(self.s, self.move_accel), v0, v1);
             total_t += t;
-            let e = d * e_per_mm;
+            let e = if widths.is_empty() {
+                d * e_per_mm
+            } else {
+                // never narrower than the layer is high, where the bead model stops holding
+                let w = ((widths[i - 1] + widths[i]) / 2.0).max(h);
+                d * SliceSettings::bead_area(w, h) * path.flow * s.flow_ratio / s.filament_area()
+            };
             self.e_total += e;
             if self.e_by_object.len() <= path.object {
                 self.e_by_object.resize(path.object + 1, 0.0);

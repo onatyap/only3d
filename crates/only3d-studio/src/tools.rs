@@ -596,6 +596,39 @@ fn describe_field(root: &Value, f: &Value) -> String {
 pub struct Empty {}
 
 #[derive(Deserialize, JsonSchema)]
+pub struct UpdateIn {
+    /// Download and install it (the user approves).
+    #[serde(default)]
+    pub install: bool,
+}
+
+fn t_update(_s: &mut Studio, i: UpdateIn) -> Result<ToolOutput, ToolError> {
+    if i.install {
+        let done = crate::update::install(None)?;
+        let text = format!("{}{}", done.message, if done.restart { " The window offers a Restart button; an agent's own only3d connection uses the new version after the agent restarts it." } else { "" });
+        return Ok(ToolOutput::text(text).with_data(json!({"installed": done.version, "restart": done.restart, "quit": done.quit})));
+    }
+    let r = match crate::update::known() {
+        Some(r) => Some(r),
+        None => crate::update::check_now()?,
+    };
+    let how = crate::update::this_install();
+    Ok(match r {
+        None => ToolOutput::text(format!("only3d {} is the newest version.", crate::update::current())).with_data(json!({"current": crate::update::current(), "newer": null})),
+        Some(r) => {
+            let what = if r.changes.is_empty() { String::new() } else { format!("\nNew:\n{}", r.changes.iter().map(|c| format!("- {c}")).collect::<Vec<_>>().join("\n")) };
+            let way = match how {
+                crate::update::Install::Source => "This copy was built from source: git pull, then cargo build --release.".to_string(),
+                crate::update::Install::Deb => "update with install: true downloads the .deb; installing it then needs the user's password (sudo apt install).".to_string(),
+                _ => "update with install: true downloads, checks and installs it (the user approves), or the user clicks the chip in the window's status bar.".to_string(),
+            };
+            ToolOutput::text(format!("only3d {} is out (this is {}).{what}\nRelease notes: {}\n{way}", r.version, crate::update::current(), r.url))
+                .with_data(json!({"current": crate::update::current(), "newer": r.version, "changes": r.changes, "url": r.url}))
+        }
+    })
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct DescribeIn {
     /// Also return an iso render of the plate.
     #[serde(default)]
@@ -894,6 +927,9 @@ pub struct ExportIn {
     /// .png view: iso, front, top…
     #[serde(default)]
     pub view: Option<String>,
+    /// Open it in Bambu Studio (.gcode.3mf: ready for Print plate).
+    #[serde(default)]
+    pub open: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1187,7 +1223,16 @@ fn slice_summary(o: &SliceOutput) -> (String, Value) {
 // tool implementations
 
 fn t_describe(s: &mut Studio, i: DescribeIn) -> Result<ToolOutput, ToolError> {
-    let (t, d) = describe::describe(s)?;
+    let (mut t, mut d) = describe::describe(s)?;
+    // a newer only3d, once a session: one line to pass on, never a prompt
+    crate::update::refresh_in_background(|_| {});
+    if !s.update_told {
+        if let Some(line) = crate::update::agent_line() {
+            t.push_str(&format!("\n\n{line}"));
+            d["update"] = json!(crate::update::known().map(|r| r.version));
+            s.update_told = true;
+        }
+    }
     let mut out = ToolOutput::text(t).with_data(d);
     if i.render {
         let png = render::render(s, &RenderRequest::default())?;
@@ -2900,11 +2945,24 @@ fn t_export(s: &mut Studio, i: ExportIn) -> Result<ToolOutput, ToolError> {
     if path.to_string_lossy().to_ascii_lowercase().ends_with(".zip") {
         return export_zip(s, &path);
     }
-    match i.each.as_deref() {
-        None => export_one(s, &path, i.ids.as_deref(), i.all_plates, &Fmt::of(&i)),
-        Some(each @ ("object" | "plate")) => export_each(s, &path, &i, each == "plate"),
-        Some(other) => Err(ToolError::new("bad_each", format!("each: '{other}'"), "use \"object\" or \"plate\"")),
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if i.open && !lower.ends_with(".3mf") {
+        return Err(ToolError::new("bad_input", "open: Bambu Studio opens .gcode.3mf and .3mf files", "export to a .gcode.3mf (sliced, ready to print) or a .3mf"));
     }
+    let mut out = match i.each.as_deref() {
+        None => export_one(s, &path, i.ids.as_deref(), i.all_plates, &Fmt::of(&i))?,
+        Some(each @ ("object" | "plate")) => export_each(s, &path, &i, each == "plate")?,
+        Some(other) => return Err(ToolError::new("bad_each", format!("each: '{other}'"), "use \"object\" or \"plate\"")),
+    };
+    if i.open {
+        crate::bambu_export::open_in_bambu_studio(&path)?;
+        out.text.push_str(if lower.ends_with(".gcode.3mf") {
+            "\nOpened in Bambu Studio, sliced as only3d sliced it: pick the printer there and press Print plate (check the AMS slot it maps the filament to)."
+        } else {
+            "\nOpened in Bambu Studio: slice it there, then Print."
+        });
+    }
+    Ok(out)
 }
 
 /// A file's name before its ending, and the ending (`.gcode.3mf` and `.only3d.json` whole).
@@ -3267,6 +3325,7 @@ fn t_history(s: &mut Studio, i: HistoryIn) -> Result<ToolOutput, ToolError> {
 
 fn register_builtin(r: &mut Registry) {
     let tools = vec![
+        def::<UpdateIn>("update", "Update only3d", "Is a newer only3d out, and what changed.", false, true, t_update),
         def::<DescribeIn>("describe", "Describe session", "Start here: the project (printer, filaments, params, plates, objects with size and health), the selection, findings, last slice. render=true adds a picture.", false, false, t_describe),
         def::<Empty>("get_project", "Get project JSON", "Return the full project document (JSON). Edit it and send it back with set_project for large changes.", false, false, t_get_project),
         def::<SetProjectIn>("set_project", "Replace project", "Replace the whole project document in one step (undoable). Validates and evaluates every object.", true, false, t_set_project),

@@ -80,8 +80,8 @@ pub enum Error {
     PrinterBusy { state: String },
 
     /// The printer answered a `project_file` request with a failure.
-    #[error("printer rejected the print: result={result} reason={reason}")]
-    PrintRejected { result: String, reason: String },
+    #[error("printer rejected the print: result={result} reason={reason}{}", err_code.map(|c| format!(" err_code={c}")).unwrap_or_default())]
+    PrintRejected { result: String, reason: String, err_code: Option<i64> },
 
     /// The printer answered a command with `result != success`.
     #[error("printer rejected command {command}: result={result} reason={reason}")]

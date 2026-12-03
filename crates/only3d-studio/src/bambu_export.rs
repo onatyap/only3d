@@ -62,6 +62,19 @@ pub(crate) fn map_overrides(ov: &std::collections::BTreeMap<String, Value>, proc
             ("fuzzy_skin_thickness", Some(x)) => set_all(process, "fuzzy_skin_thickness", &x.to_string()),
             ("fuzzy_skin_point_distance", Some(x)) => set_all(process, "fuzzy_skin_point_distance", &x.to_string()),
             ("fuzzy_skin_first_layer", _) => set_all(process, "fuzzy_skin_first_layer", if v.as_bool().unwrap_or(f.unwrap_or(0.0) != 0.0) { "1" } else { "0" }),
+            ("infill_pattern", _) => set_all(
+                process,
+                "sparse_infill_pattern",
+                match v.as_str() {
+                    Some("rectilinear") => "zig-zag",
+                    Some("concentric") => "concentric",
+                    Some("gyroid") => "gyroid",
+                    _ => "grid",
+                },
+            ),
+            ("wall_generator", _) => set_all(process, "wall_generator", if v.as_str() == Some("arachne") { "arachne" } else { "classic" }),
+            ("min_bead_width", Some(x)) => set_all(process, "min_bead_width", &x.to_string()),
+            ("min_feature_size", Some(x)) => set_all(process, "min_feature_size", &x.to_string()),
             ("ironing", _) => set_all(process, "ironing_type", if v.as_bool().unwrap_or(false) { "top" } else { "no ironing" }),
             ("bed_temp", Some(x)) => filaments.iter_mut().for_each(|c| set_all(c, "textured_plate_temp", &x.round().to_string())),
             ("flow_ratio", Some(x)) => filaments.iter_mut().for_each(|c| set_all(c, "filament_flow_ratio", &x.to_string())),
@@ -117,7 +130,25 @@ pub fn open_in_bambu_studio(path: &Path) -> Result<(), ToolError> {
     }
     #[cfg(all(not(test), not(target_os = "macos")))]
     {
-        Err(ToolError::new("open_failed", format!("opening Bambu Studio from only3d works on macOS only so far ({})", path.display()), "open the file in Bambu Studio yourself"))
+        // Windows: its installer's folder; Linux: on PATH, or the Flatpak
+        let mut tries: Vec<(String, Vec<String>)> = Vec::new();
+        if cfg!(windows) {
+            for base in [std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into()), std::env::var("LOCALAPPDATA").map(|l| format!("{l}\\Programs")).unwrap_or_default()] {
+                tries.push((format!("{base}\\Bambu Studio\\bambu-studio.exe"), Vec::new()));
+            }
+        } else {
+            tries.push(("bambu-studio".into(), Vec::new()));
+            tries.push(("flatpak".into(), vec!["run".into(), "com.bambulab.BambuStudio".into()]));
+        }
+        for (exe, pre) in tries {
+            if cfg!(windows) && !Path::new(&exe).exists() {
+                continue;
+            }
+            if only3d_model::proc::command(&exe).args(&pre).arg(path).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        Err(ToolError::new("open_failed", format!("Bambu Studio wasn't found to open {}", path.display()), "open the file in Bambu Studio yourself (File ▸ Open), or install it from bambulab.com"))
     }
     #[cfg(all(not(test), target_os = "macos"))]
     {

@@ -66,6 +66,18 @@ pub fn clip_loops_outside(loops: &[Contour], keepout: &Region) -> Vec<Contour> {
     out
 }
 
+/// The parts of open polylines `lines` inside `area`.
+pub fn clip_lines_inside(lines: &[Contour], area: &Region) -> Vec<Contour> {
+    use i_overlay::float::clip::FloatClip;
+    use i_overlay::string::clip::ClipRule;
+    let rule = ClipRule { invert: false, boundary_included: false };
+    let mut out = Vec::new();
+    for l in lines.iter().filter(|l| l.len() >= 2) {
+        out.extend(l.clip_by(area, FillRule::NonZero, rule).into_iter().filter(|p| p.len() >= 2));
+    }
+    out
+}
+
 pub fn intersection(a: &Region, b: &Region) -> Region {
     if a.is_empty() || b.is_empty() {
         return Vec::new();

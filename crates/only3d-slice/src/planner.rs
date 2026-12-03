@@ -4,7 +4,8 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::poly::{self, dist, Contour, Region, Shape, P};
-use crate::settings::{FuzzySkin, InfillPattern, SeamPosition, SliceSettings, SupportType, WallOrder};
+use crate::{arachne, gyroid};
+use crate::settings::{FuzzySkin, InfillPattern, SeamPosition, SliceSettings, SupportType, WallGenerator, WallOrder};
 use crate::slicer::LayerStack;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, PartialOrd, Ord)]
@@ -89,6 +90,10 @@ pub struct Path {
     pub speed: f64,
     /// Index into the job's objects.
     pub object: usize,
+    /// A width per point, for lines whose width varies along them (Arachne walls); empty means
+    /// `width` throughout.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub widths: Vec<f64>,
 }
 
 impl Path {
@@ -241,6 +246,9 @@ fn fuzzy_loop(pts: &[P], thickness: f64, point_distance: f64, rng: &mut Rng) -> 
 }
 
 fn walls_for_shape(shape: &Shape, layer: usize, h: f64, s: &SliceSettings, object: usize) -> Island {
+    if s.wall_generator == WallGenerator::Arachne {
+        return arachne_walls(shape, layer, h, s, object);
+    }
     let first = layer == 0;
     let w_o = if first { s.first_layer_width } else { s.outer_wall_width };
     let w_i = if first { s.first_layer_width } else { s.inner_wall_width };
@@ -261,37 +269,7 @@ fn walls_for_shape(shape: &Shape, layer: usize, h: f64, s: &SliceSettings, objec
         }
         last_inset = d;
         last_width = if k == 0 { w_o } else { w_i };
-        let mut loops = Vec::new();
-        for (si, sh) in ring.iter().enumerate() {
-            for (ci, c) in sh.iter().enumerate() {
-                if c.len() < 3 {
-                    continue;
-                }
-                let start = if k == 0 {
-                    let i = seam_index(c, s.seam, [0.0, 0.0]);
-                    if outer_seam.is_none() {
-                        outer_seam = Some(c[i]);
-                    }
-                    i
-                } else {
-                    seam_index(c, SeamPosition::Nearest, outer_seam.unwrap_or(c[0]))
-                };
-                let mut pts = rotate_to(c, start);
-                if should_fuzzify(s, layer, k, ci == 0) {
-                    let seed = ((object as u64) << 48) ^ ((layer as u64) << 24) ^ ((k as u64) << 16) ^ ((si as u64) << 8) ^ ci as u64;
-                    pts = fuzzy_loop(&pts, s.fuzzy_skin_thickness, s.fuzzy_skin_point_distance, &mut Rng::new(seed));
-                }
-                loops.push(Path {
-                    feature: if k == 0 { Feature::OuterWall } else { Feature::InnerWall },
-                    pts,
-                    closed: true,
-                    width: if k == 0 { w_o } else { w_i },
-                    flow: 1.0,
-                    speed: if k == 0 { v_o } else { v_i },
-                    object,
-                });
-            }
-        }
+        let loops = ring_paths(&ring, k, layer, s, object, last_width, if k == 0 { v_o } else { v_i }, &mut outer_seam);
         inner_loops.push(loops);
     }
     match s.wall_order {
@@ -319,6 +297,113 @@ fn walls_for_shape(shape: &Shape, layer: usize, h: f64, s: &SliceSettings, objec
         let core = poly::offset_shape(shape, -(inset + open));
         poly::drop_small(poly::offset(&core, open), 0.05)
     };
+    Island { object, walls, infill_area }
+}
+
+/// The loops of wall `k` along the edges of `ring` (the wall's centre region), seam placed: the
+/// outer wall's at `s.seam` (remembered in `outer_seam`), inner ones nearest to it.
+#[allow(clippy::too_many_arguments)]
+fn ring_paths(ring: &Region, k: u32, layer: usize, s: &SliceSettings, object: usize, width: f64, speed: f64, outer_seam: &mut Option<P>) -> Vec<Path> {
+    let mut loops = Vec::new();
+    for (si, sh) in ring.iter().enumerate() {
+        for (ci, c) in sh.iter().enumerate() {
+            if c.len() < 3 {
+                continue;
+            }
+            let start = if k == 0 {
+                let i = seam_index(c, s.seam, [0.0, 0.0]);
+                if outer_seam.is_none() {
+                    *outer_seam = Some(c[i]);
+                }
+                i
+            } else {
+                seam_index(c, SeamPosition::Nearest, outer_seam.unwrap_or(c[0]))
+            };
+            let mut pts = rotate_to(c, start);
+            if should_fuzzify(s, layer, k, ci == 0) {
+                let seed = ((object as u64) << 48) ^ ((layer as u64) << 24) ^ ((k as u64) << 16) ^ ((si as u64) << 8) ^ ci as u64;
+                pts = fuzzy_loop(&pts, s.fuzzy_skin_thickness, s.fuzzy_skin_point_distance, &mut Rng::new(seed));
+            }
+            loops.push(Path { feature: if k == 0 { Feature::OuterWall } else { Feature::InnerWall }, pts, closed: true, width, flow: 1.0, speed, object, widths: Vec::new() });
+        }
+    }
+    loops
+}
+
+/// Arachne's lines of varying width as paths of `feature`, each at the speed its widest point
+/// allows.
+fn bead_paths(beads: Vec<arachne::Bead>, feature: Feature, speed: f64, s: &SliceSettings, h: f64, object: usize) -> Vec<Path> {
+    beads
+        .into_iter()
+        .map(|b| {
+            let wmax = b.widths.iter().copied().fold(0.0, f64::max);
+            let mean = b.widths.iter().sum::<f64>() / b.widths.len().max(1) as f64;
+            Path { feature, pts: b.pts, closed: b.closed, width: mean, flow: 1.0, speed: cap_speed(s, speed, wmax, h), object, widths: b.widths }
+        })
+        .collect()
+}
+
+/// Arachne walls (`wall_generator: arachne`): wall `k` loops only where two full lines fit side
+/// by side; what is too thin for that gets centre lines as wide as it is thick, and so does the
+/// sliver left between the last wall and the infill.
+fn arachne_walls(shape: &Shape, layer: usize, h: f64, s: &SliceSettings, object: usize) -> Island {
+    let first = layer == 0;
+    let w_o = if first { s.first_layer_width } else { s.outer_wall_width };
+    let w_i = if first { s.first_layer_width } else { s.inner_wall_width };
+    let (sp_o, sp_i) = (SliceSettings::spacing(w_o, h), SliceSettings::spacing(w_i, h));
+    let v_o = cap_speed(s, if first { s.first_layer_speed } else { s.outer_wall_speed }, w_o, h);
+    let v_i = cap_speed(s, if first { s.first_layer_speed } else { s.inner_wall_speed }, w_i, h);
+    let prm = |w: f64| arachne::Params { nominal: w, min_width: s.min_bead_width.max(h), min_feature: s.min_feature_size };
+
+    // `area`: where wall k's lines go, out to their outer edges
+    let mut area: Region = vec![shape.clone()];
+    let mut levels: Vec<Vec<Path>> = Vec::new();
+    let mut outer_seam: Option<P> = None;
+    let mut last_ring: Option<(Region, f64)> = None;
+    for k in 0..s.wall_loops.max(1) {
+        let (w, sp, v) = if k == 0 { (w_o, sp_o, v_o) } else { (w_i, sp_i, v_i) };
+        let feature = if k == 0 { Feature::OuterWall } else { Feature::InnerWall };
+        // where two lines fit side by side; the rest (bigger than a sliver) is thin
+        let open = poly::offset(&poly::offset(&area, -sp), sp);
+        let thin = poly::drop_small(poly::difference(&area, &open), w * w * 0.25);
+        let thick = poly::difference(&area, &thin);
+        let ring = poly::offset(&thick, -w / 2.0);
+        let mut level = ring_paths(&ring, k, layer, s, object, w, v, &mut outer_seam);
+        level.extend(bead_paths(arachne::centre_lines(&thin, &prm(w)), feature, v, s, h, object));
+        if !level.is_empty() {
+            levels.push(level);
+        }
+        if ring.is_empty() {
+            last_ring = None;
+            break;
+        }
+        area = poly::offset(&ring, -(sp + sp_i) / 2.0 + w_i / 2.0);
+        last_ring = Some((ring, sp));
+        if area.is_empty() {
+            break;
+        }
+    }
+    let mut walls: Vec<Path> = Vec::new();
+    let infill_area = match last_ring {
+        None => Vec::new(),
+        Some((ring, sp)) => {
+            // as classic walls: the infill reaches `infill_wall_overlap` into the last wall,
+            // opened so strips too narrow for a line vanish; those strips get centre lines
+            let w_fill = if first { s.first_layer_width } else { s.solid_infill_width };
+            let open = SliceSettings::spacing(w_fill, h) * (1.0 - INSET_OVERLAP_TOLERANCE) / 2.0;
+            let inside = poly::offset(&ring, -sp / 2.0);
+            let gaps = poly::drop_small(poly::difference(&inside, &poly::offset(&poly::offset(&inside, -open), open)), 0.01);
+            if let Some(level) = levels.last_mut() {
+                level.extend(bead_paths(arachne::gap_lines(&gaps, &prm(w_i)), Feature::InnerWall, v_i, s, h, object));
+            }
+            let core = poly::offset(&ring, -(sp / 2.0 - s.infill_wall_overlap * w_i) - open);
+            poly::drop_small(poly::offset(&core, open), 0.05)
+        }
+    };
+    match s.wall_order {
+        WallOrder::InnerOuter => levels.iter().rev().for_each(|l| walls.extend(l.iter().cloned())),
+        WallOrder::OuterInner => levels.iter().for_each(|l| walls.extend(l.iter().cloned())),
+    }
     Island { object, walls, infill_area }
 }
 
@@ -396,7 +481,7 @@ fn fill_paths(area: &Region, feature: Feature, angle: f64, spacing: f64, width: 
     let segs = poly::hatch(area, angle, spacing, phase);
     link_segments(segs, area, spacing * 2.5, width)
         .into_iter()
-        .map(|pts| Path { feature, pts, closed: false, width, flow, speed, object })
+        .map(|pts| Path { feature, pts, closed: false, width, flow, speed, object, widths: Vec::new() })
         .collect()
 }
 
@@ -518,7 +603,7 @@ pub fn support_regions(regions: &[Region], obstacles: &[Region], stack: &LayerSt
 /// Tree branches: a loop around each, hollow like Bambu Studio's organic trees, with the
 /// second loops and ribs the tree planned. The first layer is filled for grip on the plate.
 fn tree_paths(sup: &SupportLayer, first: bool, w: f64, h: f64, v: f64, object: usize) -> Vec<Path> {
-    let path = |pts: Vec<P>, closed: bool| Path { feature: Feature::Support, pts, closed, width: w, flow: 1.0, speed: v, object };
+    let path = |pts: Vec<P>, closed: bool| Path { feature: Feature::Support, pts, closed, width: w, flow: 1.0, speed: v, object, widths: Vec::new() };
     let mut out: Vec<Path> = if first { poly::offset(&sup.body, -w / 2.0).into_iter().flatten().filter(|c| c.len() >= 3).map(|c| path(c, true)).collect() } else { sup.loops.iter().map(|c| path(c.clone(), true)).collect() };
     out.extend(sup.walls.iter().filter(|c| c.len() >= 3).map(|c| path(c.clone(), true)));
     out.extend(sup.ribs.iter().filter(|r| r.len() >= 2).map(|r| path(r.clone(), false)));
@@ -653,6 +738,11 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                                 let spacing = sp / s.infill_density;
                                 paths.extend(fill_paths(&sparse, Feature::SparseInfill, solid_angle, spacing, w_sp, v, 1.0, isl.object, 0.0));
                             }
+                            InfillPattern::Gyroid => {
+                                for pts in gyroid::lines(&sparse, stack.tops[l], sp, s.infill_density) {
+                                    paths.push(Path { feature: Feature::SparseInfill, pts, closed: false, width: w_sp, flow: 1.0, speed: v, object: isl.object, widths: Vec::new() });
+                                }
+                            }
                             InfillPattern::Concentric => {
                                 let spacing = sp / s.infill_density;
                                 let mut ring = poly::offset(&sparse, -w_sp / 2.0);
@@ -660,7 +750,7 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                                 while !ring.is_empty() && guard < 500 {
                                     for sh in &ring {
                                         for c in sh {
-                                            paths.push(Path { feature: Feature::SparseInfill, pts: c.clone(), closed: true, width: w_sp, flow: 1.0, speed: v, object: isl.object });
+                                            paths.push(Path { feature: Feature::SparseInfill, pts: c.clone(), closed: true, width: w_sp, flow: 1.0, speed: v, object: isl.object, widths: Vec::new() });
                                         }
                                     }
                                     ring = poly::offset(&ring, -spacing);
@@ -757,6 +847,7 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                         let mut p = group.swap_remove(gi);
                         if rev {
                             p.pts.reverse();
+                            p.widths.reverse();
                         }
                         cur = p.end();
                         ordered.push(p);
@@ -820,9 +911,9 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
             for k in 0..loops {
                 let rings: Vec<Contour> = poly::offset(&outer, gap + w / 2.0 + k as f64 * sp).into_iter().filter_map(|s| s.into_iter().next()).collect();
                 if keepout.is_empty() {
-                    brim.extend(rings.into_iter().map(|c| Path { feature: Feature::Brim, pts: c, closed: true, width: w, flow: 1.0, speed, object: 0 }));
+                    brim.extend(rings.into_iter().map(|c| Path { feature: Feature::Brim, pts: c, closed: true, width: w, flow: 1.0, speed, object: 0, widths: Vec::new() }));
                 } else {
-                    brim.extend(poly::clip_loops_outside(&rings, &keepout).into_iter().map(|c| Path { feature: Feature::Brim, pts: c, closed: false, width: w, flow: 1.0, speed, object: 0 }));
+                    brim.extend(poly::clip_loops_outside(&rings, &keepout).into_iter().map(|c| Path { feature: Feature::Brim, pts: c, closed: false, width: w, flow: 1.0, speed, object: 0, widths: Vec::new() }));
                 }
             }
             taken = poly::union(&taken, &poly::offset(&outer, gap + bw + w / 2.0));
@@ -850,7 +941,7 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
             let ring = poly::offset(&poly::offset(&outer, base + w / 2.0 + k as f64 * sp + 3.0), -3.0);
             for s in ring {
                 if let Some(c) = s.first() {
-                    skirt.push(Path { feature: Feature::Brim, pts: c.clone(), closed: true, width: w, flow: 1.0, speed: cap_speed(global, global.first_layer_speed, w, stack.heights[0]), object: 0 });
+                    skirt.push(Path { feature: Feature::Brim, pts: c.clone(), closed: true, width: w, flow: 1.0, speed: cap_speed(global, global.first_layer_speed, w, stack.heights[0]), object: 0, widths: Vec::new() });
                 }
             }
         }
@@ -938,6 +1029,68 @@ mod tests {
         assert!(paths.iter().any(|p| p.feature == Feature::SparseInfill));
     }
 
+    /// Arachne (`wall_generator: arachne`): a 0.3 mm fin that classic walls leave out gets a
+    /// line, a 0.6 mm fin gets one line instead of a loop whose sides overlap, and the plastic
+    /// laid matches the fin's area.
+    #[test]
+    fn arachne_fills_thin_fins_classic_skips_or_overfills() {
+        let fin = |t: f64| -> Shape { vec![vec![[0.0, 0.0], [10.0, 0.0], [10.0, t], [0.0, t]]] };
+        let h = 0.2;
+        let classic = SliceSettings::default();
+        let arachne = SliceSettings { wall_generator: WallGenerator::Arachne, ..Default::default() };
+        let area_laid = |paths: &[Path]| -> f64 {
+            paths
+                .iter()
+                .map(|p| {
+                    let ws = if p.widths.is_empty() { vec![p.width; p.pts.len()] } else { p.widths.clone() };
+                    p.pts.windows(2).zip(ws.windows(2)).map(|(q, w)| dist(q[0], q[1]) * SliceSettings::spacing((w[0] + w[1]) / 2.0, h)).sum::<f64>()
+                        + if p.closed { dist(*p.pts.last().unwrap(), p.pts[0]) * SliceSettings::spacing(p.width, h) } else { 0.0 }
+                })
+                .sum()
+        };
+        assert!(walls_for_shape(&fin(0.3), 5, h, &classic, 0).walls.is_empty(), "classic leaves a 0.3 mm fin out");
+        let thin = walls_for_shape(&fin(0.3), 5, h, &arachne, 0).walls;
+        assert_eq!(thin.len(), 1, "{thin:?}");
+        assert!(!thin[0].closed && thin[0].widths.iter().all(|w| (*w - arachne.min_bead_width).abs() < 1e-9));
+
+        let mid = walls_for_shape(&fin(0.6), 5, h, &arachne, 0).walls;
+        assert_eq!(mid.len(), 1, "one line, not a loop");
+        let laid = area_laid(&mid);
+        assert!(laid > 0.6 * 10.0 * 0.85 && laid < 0.6 * 10.0 * 1.1, "{laid:.2} mm² for 6 mm²");
+        let overfilled = area_laid(&walls_for_shape(&fin(0.6), 5, h, &classic, 0).walls);
+        assert!(overfilled > laid * 1.3, "classic's loop overlaps itself: {overfilled:.2} vs {laid:.2}");
+    }
+
+    /// A thick part: Arachne's walls are classic's loops.
+    #[test]
+    fn arachne_walls_on_a_thick_part_are_the_classic_loops() {
+        let sq: Shape = vec![vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]];
+        let classic = walls_for_shape(&sq, 5, 0.2, &SliceSettings::default(), 0);
+        let arachne = walls_for_shape(&sq, 5, 0.2, &SliceSettings { wall_generator: WallGenerator::Arachne, ..Default::default() }, 0);
+        assert_eq!(classic.walls.len(), arachne.walls.len());
+        for (a, b) in classic.walls.iter().zip(&arachne.walls) {
+            assert!((a.length() - b.length()).abs() < 0.05, "{} vs {}", a.length(), b.length());
+            assert_eq!(a.feature, b.feature);
+        }
+        assert!((poly::region_area(&classic.infill_area) - poly::region_area(&arachne.infill_area)).abs() < 0.5);
+    }
+
+    #[test]
+    fn plans_gyroid_infill() {
+        let mut m = shapes::cuboid(Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        m.translate(Vec3::new(100.0, 100.0, 0.0));
+        let stack = LayerStack::new(10.0, 0.2, 0.2);
+        let (regions, _) = slice_mesh(&m, &stack.cut_planes());
+        let s = SliceSettings { infill_pattern: InfillPattern::Gyroid, ..Default::default() };
+        let layers = plan(&[PlannerObject { regions: &regions, settings: &s, cover: None, support: false, interface_object: None }], &stack, &s);
+        let sparse = |l: &LayerPlan| l.paths.iter().filter(|p| p.feature == Feature::SparseInfill).map(|p| p.length()).sum::<f64>();
+        let (a, b) = (sparse(&layers[20]), sparse(&layers[30]));
+        assert!(a > 50.0 && b > 50.0, "{a} {b}");
+        // the waves move with height
+        let first = |l: &LayerPlan| l.paths.iter().find(|p| p.feature == Feature::SparseInfill).map(|p| p.pts[0]).unwrap();
+        assert!(dist(first(&layers[20]), first(&layers[21])) > 0.01);
+    }
+
     #[test]
     fn plans_a_cube() {
         let mut m = shapes::cuboid(Vec3::new(20.0, 20.0, 10.0)).unwrap();
@@ -1010,3 +1163,4 @@ mod tests {
         assert!(count(&every[25], Feature::InnerWall) > 4 * count(&plain[25], Feature::InnerWall));
     }
 }
+

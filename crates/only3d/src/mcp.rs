@@ -22,7 +22,8 @@ pub const INSTRUCTIONS: &str = "only3d: parametric 3D modelling, slicing and pri
 Start with `describe`. Model with `add_object` (its description has the shape grammar) and put sizes the user may change in `set_params`. \
 Before saying a part is done, `check` it and `render` it and look at the picture. Errors carry a code and a hint: follow the hint. \
 Your calls go to the only3d window the user has open (its id, like k7m2, is on its agent link chip); with none open, the first call opens one; on `session_choice_needed`, ask the user which and call `session`. \
-Printer actions that start, stop or destroy something wait for the user's approval; on `denied_by_user`, don't retry: ask what they want.";
+Printer actions that start, stop or destroy something wait for the user's approval; on `denied_by_user`, don't retry: ask what they want. \
+A Bambu printer that refuses only3d's commands (`printer_auth_required`) is in cloud mode or has Developer Mode off: `printer_lan_mode` has the steps for its model; `export` with `open: true` hands the plate to Bambu Studio instead.";
 
 /// Live state an agent (or its user, e.g. via @-mentions in Claude Code) can attach as context:
 /// (uri, name, mime type, tool that produces it, description).

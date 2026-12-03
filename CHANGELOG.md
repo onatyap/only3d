@@ -4,6 +4,42 @@
 
 Fixes for friction found while printing (roadmap F-27 to F-43).
 
+- **Gyroid infill:** `infill_pattern: gyroid` (and Bambu presets that ask for it) prints the
+  gyroid's waves, which change with height, so the infill is about as strong every way and looks
+  even through translucent parts. Its line length matches Bambu Studio 2.09's at 15% on the H2D
+  presets (6.83 g against Bambu's 6.90 g on a 30 mm cube).
+- **Arachne walls:** `wall_generator: arachne` (and Bambu presets that ask for it) lays wall
+  loops only where two full lines fit, and fills what is thinner with lines as wide as the part
+  is thick: thin fins and lettering that classic walls skipped are printed, a wall between one
+  and two lines wide gets one line instead of an overlapping loop, and the sliver between the
+  last wall and the infill is filled. `min_bead_width` and `min_feature_size` come from the
+  preset (85% and 25% of the nozzle). A thin-walled test part: 1.97 g against Bambu Studio's
+  1.99 g.
+- **A slice says what it prints (F-54):** a process preset that asks for an infill only3d's
+  slicer doesn't have (cubic, lightning…) gets a warning naming the grid it prints instead, and
+  the G-code's config and `project_settings.config` name what was printed. An `infill_pattern`
+  or `wall_generator` set with `set_process` is written there too, and reaches Bambu Studio
+  projects. OrcaSlicer's `rectilinear` infill now prints as rectilinear instead of grid.
+- **A printer that refuses only3d's commands (F-55):** alert `0500_0500_0001_0007`, which
+  Bambu's list leaves without text, now reads as what it is: the printer accepts only
+  Bambu-signed commands (cloud mode, or Developer Mode off). While it shows, the print preflight
+  fails before anyone is asked to approve. A start the printer refuses this way, or answers only
+  with that alert, returns `printer_auth_required` ("not printing; the printer stays idle"),
+  records no print and charges no spool. The print dialog then offers *Open in Bambu Studio*
+  (the plate as only3d sliced it, ready for Print plate) and the LAN Only and Developer Mode
+  steps for the printer's model, with a check once they're done. Agents get the same:
+  `printer_lan_mode` (steps per model; `check: true` connects again and says what it sees) and
+  `export` with `open: true`. The steps for every Bambu model:
+  [docs/lan-only.md](docs/lan-only.md).
+- **New versions, quietly:** when a newer only3d is out, the window's status bar shows a chip
+  (and keeps showing it across restarts until you update or skip that version); agents get one
+  line in `describe`, once per session, to pass on. Clicking the chip shows what changed with
+  **Update now**, which downloads the file for your computer from the release, checks it against
+  the release's `SHA256SUMS.txt` and installs it: the app replaced on macOS, the installer run on
+  Windows, the AppImage or binary replaced on Linux (a .deb is downloaded and the `sudo apt
+  install` command given). Then **Restart**. Agents: `update` (what's new) and `update` with
+  `install: true` (the user approves it in the window). Terminals: `only3d update` and
+  `only3d update --check`. Release notes now carry the version's "What changed".
 - The Windows programs carry only3d's icon and version details, and the installer says what it changes and what only3d sends over the network ([docs/privacy.md](docs/privacy.md)). Releases can be signed through SignPath Foundation ([docs/code-signing.md](docs/code-signing.md)).
 - **A run-out empties the spool:** when the printer reports that filament ran out
   (`07xx_8011`), the spool in the active nozzle's tray goes to 0 g in the ledger, once per

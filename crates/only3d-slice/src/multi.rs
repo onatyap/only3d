@@ -125,14 +125,14 @@ fn rows_paths(rows: &[usize], min: [f64; 2], max: [f64; 2], w: f64, speed: f64, 
             pts.push([min[0], y]);
         }
     }
-    vec![Path { feature: Feature::PrimeTower, pts, closed: false, width: w, flow: 1.0, speed, object }]
+    vec![Path { feature: Feature::PrimeTower, pts, closed: false, width: w, flow: 1.0, speed, object, widths: Vec::new() }]
 }
 
 /// Rows the old nozzle wipes on before a switch (Bambu Studio's NOZZLE_CHANGE block).
 const WIPE_ROWS: usize = 2;
 
 fn loop_path(min: [f64; 2], max: [f64; 2], w: f64, speed: f64, object: usize) -> Path {
-    Path { feature: Feature::PrimeTower, pts: vec![[min[0], min[1]], [max[0], min[1]], [max[0], max[1]], [min[0], max[1]]], closed: true, width: w, flow: 1.0, speed, object }
+    Path { feature: Feature::PrimeTower, pts: vec![[min[0], min[1]], [max[0], min[1]], [max[0], max[1]], [min[0], max[1]]], closed: true, width: w, flow: 1.0, speed, object, widths: Vec::new() }
 }
 
 /// Place the tower and add its paths to the layers, after the changes in `orders`. Tower paths
@@ -304,7 +304,7 @@ mod tests {
     use super::*;
 
     fn p(object: usize, x: f64) -> Path {
-        Path { feature: Feature::OuterWall, pts: vec![[x, 10.0], [x + 5.0, 10.0]], closed: false, width: 0.45, flow: 1.0, speed: 100.0, object }
+        Path { feature: Feature::OuterWall, pts: vec![[x, 10.0], [x + 5.0, 10.0]], closed: false, width: 0.45, flow: 1.0, speed: 100.0, object, widths: Vec::new() }
     }
 
     fn layer(i: usize, paths: Vec<Path>) -> LayerPlan {

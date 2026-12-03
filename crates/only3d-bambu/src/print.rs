@@ -87,6 +87,8 @@ pub fn start_print_with(client: &PrinterClient, job: &PrintJob, ack_timeout: Dur
                     return Err(Error::PrintRejected {
                         result: r,
                         reason: reason.unwrap_or_default(),
+                        // Bambu's 2025 firmware: 84033543 = an unsigned command refused
+                        err_code: p.get("err_code").and_then(Value::as_i64).filter(|c| *c != 0),
                     });
                 }
                 return Ok(StartPrintAck {
