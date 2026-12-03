@@ -533,11 +533,11 @@ mod tests {
         let mac = detect(Path::new("/Applications/only3d.app/Contents/MacOS/only3d"), None, "macos");
         assert_eq!(mac, Install::MacApp(PathBuf::from("/Applications/only3d.app")));
         assert_eq!(asset_for(&r, &mac).unwrap().name, "only3d-0.2.1-macos-universal.dmg");
-        assert_eq!(detect(Path::new("/home/u/only3d/target/release/only3d"), None, "linux"), Install::Source);
-        assert_eq!(detect(Path::new("/tmp/.mount_x/usr/bin/only3d"), Some(PathBuf::from("/home/u/only3d.AppImage")), "linux"), Install::AppImage(PathBuf::from("/home/u/only3d.AppImage")));
+        assert_eq!(detect(Path::new("/home/user/only3d/target/release/only3d"), None, "linux"), Install::Source);
+        assert_eq!(detect(Path::new("/tmp/.mount_x/usr/bin/only3d"), Some(PathBuf::from("/home/user/only3d.AppImage")), "linux"), Install::AppImage(PathBuf::from("/home/user/only3d.AppImage")));
         assert_eq!(detect(Path::new("/usr/bin/only3d"), None, "linux"), Install::Deb);
-        assert_eq!(detect(Path::new("/home/u/bin/only3d"), None, "linux"), Install::Binary(PathBuf::from("/home/u/bin/only3d")));
-        assert_eq!(detect(Path::new("C:/Users/u/AppData/Local/Programs/only3d/only3d-app.exe"), None, "windows"), Install::Windows);
+        assert_eq!(detect(Path::new("/home/user/bin/only3d"), None, "linux"), Install::Binary(PathBuf::from("/home/user/bin/only3d")));
+        assert_eq!(detect(Path::new("C:/Users/user/AppData/Local/Programs/only3d/only3d-app.exe"), None, "windows"), Install::Windows);
         assert!(asset_for(&r, &Install::Source).is_none());
     }
 
