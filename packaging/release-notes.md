@@ -33,11 +33,15 @@ Code, Cursor and any other MCP client.
   profiles); Klipper, OctoPrint and PrusaLink printers print over the network. Prints have
   been run on the H2D only. [docs/printers.md](https://github.com/onatyap/only3d/blob/main/docs/printers.md) lists
   how far each printer is tested. Starting prints needs the printer in LAN Only mode with
-  Developer Mode on.
+  Developer Mode on ([the steps for each model](https://github.com/onatyap/only3d/blob/main/docs/lan-only.md));
+  without them, only3d hands the plate to Bambu Studio to print.
 - Multi-filament prints aren't verified yet: the one tried hung the H2D at its filament change.
   only3d says so before such a print and asks for an extra yes.
 - Optional: [OpenSCAD](https://openscad.org) opens `.scad` files, and ffmpeg shows the printer
   camera.
+- Updating: from 0.3.0 on, a newer version shows as a chip in the window's status bar; **Update
+  now** downloads it, checks it against `SHA256SUMS.txt` and installs it (or run
+  `only3d update`). Coming from 0.2.0 or older, install this one as above.
 - `SHA256SUMS.txt` lists each file's checksum.
 - No telemetry: [what only3d connects to](https://github.com/onatyap/only3d/blob/main/docs/privacy.md).
   [Code signing policy](https://github.com/onatyap/only3d/blob/main/docs/code-signing.md): Windows builds are to be signed through SignPath Foundation (applied for; unsigned until then).

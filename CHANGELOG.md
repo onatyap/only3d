@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-03)
 
-Fixes for friction found while printing (roadmap F-27 to F-43).
+Gyroid infill and Arachne walls, updates in one step, printers that refuse only3d's commands
+explained before you approve, and fixes for friction found while printing (roadmap F-27 to F-55).
 
 - **Gyroid infill:** `infill_pattern: gyroid` (and Bambu presets that ask for it) prints the
   gyroid's waves, which change with height, so the infill is about as strong every way and looks
@@ -38,9 +39,11 @@ Fixes for friction found while printing (roadmap F-27 to F-43).
   the release's `SHA256SUMS.txt` and installs it: the app replaced on macOS, the installer run on
   Windows, the AppImage or binary replaced on Linux (a .deb is downloaded and the `sudo apt
   install` command given). Then **Restart**. Agents: `update` (what's new) and `update` with
-  `install: true` (the user approves it in the window). Terminals: `only3d update` and
+  `install: true` (the user approves it in the window); the window answers an agent's install at
+  once, with Restart, or on Windows by closing so the installer can finish (asking first about
+  unsaved changes). Terminals: `only3d update` and
   `only3d update --check`. Release notes now carry the version's "What changed".
-- The Windows programs carry only3d's icon and version details, and the installer says what it changes and what only3d sends over the network ([docs/privacy.md](docs/privacy.md)). Releases can be signed through SignPath Foundation ([docs/code-signing.md](docs/code-signing.md)).
+- **Windows details:** the programs carry only3d's icon and version details, and the installer says what it changes and what only3d sends over the network ([docs/privacy.md](docs/privacy.md)). Releases can be signed through SignPath Foundation ([docs/code-signing.md](docs/code-signing.md)).
 - **A run-out empties the spool:** when the printer reports that filament ran out
   (`07xx_8011`), the spool in the active nozzle's tray goes to 0 g in the ledger, once per
   run-out, so a fresh spool put in the same slot during that pause keeps its grams.

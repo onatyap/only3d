@@ -39,20 +39,28 @@ LAN Only mode alone is enough there. Menu names differ between firmware versions
 printer's own screen is the guide; the paths for models only3d hasn't checked come from
 published guides (SimplyPrint's help centre, May 2026, and others).
 
-Notes by model:
+On the A1 series the access code shows only once LAN Only is on; if it reads all zeros, turn LAN
+Only off and on again.
 
-- **P1 series:** file uploads in LAN Only mode need a microSD card in the printer.
-- **A1 series:** the access code shows only once LAN Only is on; if it reads all zeros, turn LAN
-  Only off and on again. Uploads need a microSD card.
-- **H2 series:** uploads need a USB flash drive in the top port.
+## What you gain and what you give up
 
-## What changes
+What you gain:
+
+- only3d and your agents can start, pause and stop prints, and send the plate exactly as only3d
+  sliced it (gyroid infill, Arachne walls).
+- Printing, status and the camera run over your own network only: they keep working without
+  internet or Bambu's servers, and nothing about your prints passes through Bambu's cloud.
+- Bambu Studio and OrcaSlicer still print over your network: add the printer there with its IP
+  address and access code.
+
+What you give up:
 
 - The Bambu Handy app and printing from away (Bambu's cloud) stop working while LAN Only is on.
-- Bambu Studio still prints over your network: add the printer there with its IP address and
-  access code.
-- Firmware updates come from Bambu Studio over the network or from a card, not the Handy app;
-  or turn LAN Only off for the update.
-- Any app on your network that has the access code can control the printer, as only3d does.
+- Firmware updates through the Handy app stop: update from a card, or turn LAN Only off for the
+  update.
+- With Developer Mode, any app on your network that has the access code can control the
+  printer, as only3d does: keep the code to yourself.
+- P1 and A1 series: print files go to a microSD card, which must be in the printer. H2 series:
+  to a USB flash drive in the top port.
 
-Turning LAN Only off again puts everything back.
+Turning LAN Only off again puts it all back.

@@ -23,8 +23,10 @@ struct Family {
     menu: &'static str,
     /// The first firmware with Developer Mode (older firmware has no authorization to lift).
     firmware: Option<&'static str>,
-    /// Anything special on this family.
+    /// Anything special about the steps on this family.
     note: Option<&'static str>,
+    /// What LAN Only costs on this family besides what it costs on every printer.
+    cost: Option<&'static str>,
     /// only3d checked these steps on the printer.
     checked: bool,
 }
@@ -37,6 +39,7 @@ const FAMILIES: &[Family] = &[
         menu: "Settings ▸ Network (some firmware names it \"LAN Mode\")",
         firmware: Some("01.01.00.01 on the H2D"),
         note: None,
+        cost: Some("Print files go to a USB flash drive in the top port, as they do from Bambu Studio over the network."),
         checked: true,
     },
     Family {
@@ -46,6 +49,7 @@ const FAMILIES: &[Family] = &[
         menu: "Settings ▸ Network (some firmware names it \"LAN Mode\")",
         firmware: None,
         note: Some("Developer Mode is there from the first firmware."),
+        cost: None,
         checked: false,
     },
     Family {
@@ -55,6 +59,7 @@ const FAMILIES: &[Family] = &[
         menu: "Settings ▸ Network (on some firmware: Settings ▸ LAN Mode)",
         firmware: Some("01.08.03.00"),
         note: None,
+        cost: None,
         checked: false,
     },
     Family {
@@ -63,7 +68,8 @@ const FAMILIES: &[Family] = &[
         screen: "screen and dial",
         menu: "Settings ▸ WLAN (Network); Developer Mode is further down the same page",
         firmware: Some("01.08.02.00"),
-        note: Some("File uploads in LAN Only mode need a microSD card in the printer."),
+        note: None,
+        cost: Some("Print files go to a microSD card, which must be in the printer: without one, nothing can be sent over the network."),
         checked: false,
     },
     Family {
@@ -72,7 +78,8 @@ const FAMILIES: &[Family] = &[
         screen: "touchscreen",
         menu: "Settings ▸ WLAN (Network)",
         firmware: Some("01.05.00.00"),
-        note: Some("The access code shows only once LAN Only is on; if it reads all zeros, turn LAN Only off and on again. Uploads need a microSD card."),
+        note: Some("The access code shows only once LAN Only is on; if it reads all zeros, turn LAN Only off and on again."),
+        cost: Some("Print files go to a microSD card, which must be in the printer: without one, nothing can be sent over the network."),
         checked: false,
     },
 ];
@@ -84,8 +91,10 @@ pub struct Guide {
     pub model: String,
     pub family: String,
     pub steps: Vec<String>,
-    /// What changes for the user.
-    pub trade_offs: Vec<String>,
+    /// What LAN Only and Developer Mode bring.
+    pub gains: Vec<String>,
+    /// What they cost.
+    pub costs: Vec<String>,
     /// The other way: print from Bambu Studio, nothing changed on the printer.
     pub alternative: String,
     /// only3d checked these steps on this family.
@@ -134,12 +143,21 @@ pub fn guide(model: Option<&str>) -> Guide {
         model: name,
         family: f.map(|f| f.label).unwrap_or("Bambu Lab").to_string(),
         steps,
-        trade_offs: vec![
-            "The Bambu Handy app and printing from away (Bambu's cloud) stop working while LAN Only is on.".into(),
-            "Bambu Studio still prints over your network: add the printer there with its IP address and access code.".into(),
-            "Firmware updates come from Bambu Studio over the network or a card, not the Handy app; or turn LAN Only off for the update.".into(),
-            "Any app on your network that has the access code can control the printer, as only3d does.".into(),
+        gains: vec![
+            "only3d and your agents can start, pause and stop prints, and send the plate exactly as only3d sliced it (gyroid infill, Arachne walls).".into(),
+            "Printing, status and the camera run over your own network only: they keep working without internet or Bambu's servers, and nothing about your prints passes through Bambu's cloud.".into(),
+            "Bambu Studio and OrcaSlicer still print over your network: add the printer there with its IP address and access code.".into(),
         ],
+        costs: {
+            let mut c: Vec<String> = vec![
+                "The Bambu Handy app and printing from away (Bambu's cloud) stop working while LAN Only is on.".into(),
+                "Firmware updates through the Handy app stop: update from a card, or turn LAN Only off for the update.".into(),
+                "With Developer Mode, any app on your network that has the access code can control the printer, as only3d does: keep the code to yourself.".into(),
+            ];
+            c.extend(f.and_then(|f| f.cost).map(str::to_string));
+            c.push("Turning LAN Only off again puts it all back.".into());
+            c
+        },
         alternative: "Leave the printer as it is and print this plate from Bambu Studio: export it as a .gcode.3mf with open: true (only3d's slice, as checked), then press Print plate there.".into(),
         checked: f.is_some_and(|f| f.checked),
     }
@@ -149,11 +167,12 @@ impl Guide {
     pub fn text(&self) -> String {
         let steps: Vec<String> = self.steps.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1)).collect();
         format!(
-            "To start prints from only3d on the {} ({}), turn on LAN Only Mode and then Developer Mode:\n{}\nWhat changes:\n{}\nOr: {}{}",
+            "To start prints from only3d on the {} ({}), turn on LAN Only Mode and then Developer Mode:\n{}\nWhat you gain:\n{}\nWhat you give up:\n{}\nOr: {}{}",
             self.model,
             self.family,
             steps.join("\n"),
-            self.trade_offs.iter().map(|t| format!("- {t}")).collect::<Vec<_>>().join("\n"),
+            self.gains.iter().map(|t| format!("- {t}")).collect::<Vec<_>>().join("\n"),
+            self.costs.iter().map(|t| format!("- {t}")).collect::<Vec<_>>().join("\n"),
             self.alternative,
             if self.checked { "" } else { "\n(Menu names differ between firmware versions; the printer's own screen is the guide.)" }
         )
@@ -185,6 +204,11 @@ mod tests {
         assert!(h2d.text().contains("Settings ▸ Network") && h2d.text().contains("Developer Mode"));
         let p1s = guide(Some("P1S"));
         assert!(p1s.text().contains("WLAN") && p1s.text().contains("01.08.02.00") && p1s.text().contains("Menu names differ"));
+        // both sides, with the P1's own cost (the microSD card) among the costs, not the steps
+        assert!(p1s.gains.iter().any(|g| g.contains("start, pause and stop")) && p1s.gains.iter().any(|g| g.contains("without internet")));
+        assert!(p1s.costs.iter().any(|c| c.contains("Handy")) && p1s.costs.iter().any(|c| c.contains("microSD")));
+        assert!(!p1s.steps.iter().any(|s| s.contains("microSD")));
+        assert!(p1s.text().contains("What you gain:") && p1s.text().contains("What you give up:"));
         assert_eq!(guide(Some("Bambu Lab H2D 0.4 nozzle")).model, "H2D");
         assert!(guide(Some("Bambu Lab H2D 0.4 nozzle")).checked, "a machine preset's name finds its family");
         let unknown = guide(None);

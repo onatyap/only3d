@@ -948,6 +948,9 @@ impl App {
         if app.persist {
             app.update = crate::update::UpdateUi::start(&cc.egui_ctx, app.cfg.check_updates);
         }
+        // an install by an agent (through this window's session) wakes the window at once
+        let wake = cc.egui_ctx.clone();
+        only3d_studio::update::on_installed(move || wake.request_repaint());
         // the last run crashed: say so, once, and offer the report
         if app.shot.is_none() {
             if let Some((file, what)) = only3d_studio::crash::unseen() {
@@ -1135,6 +1138,16 @@ impl App {
                     "shortcuts" => app.show_shortcuts = true,
                     "agent" => app.dialog = Some(Dialog::ConnectAgent(Default::default())),
                     // the status bar's "newer version" chip, for a made-up release
+                    // an agent's install arriving from another thread while the window is idle:
+                    // the window wakes and offers Restart
+                    // (`update_installed_quit`: the Windows installer's, which closes the window)
+                    w @ ("update_installed" | "update_installed_quit") => {
+                        let quit = w == "update_installed_quit";
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(800));
+                            only3d_studio::update::announce(&only3d_studio::update::Installed { version: "0.3.1".into(), message: "only3d 0.3.1 is installed.".into(), restart: !quit, quit });
+                        });
+                    }
                     // the print dialog when the printer refuses only3d's commands (cloud mode)
                     "lan_mode" => {
                         app.print_modal = Some(PrintStage::LanMode {
@@ -1572,16 +1585,9 @@ impl App {
                 }
             }
             (Kind::Update, r) => match r {
-                Ok(o) => {
-                    let restart = o.data.get("restart").and_then(Value::as_bool).unwrap_or(false);
-                    let quit = o.data.get("quit").and_then(Value::as_bool).unwrap_or(false);
-                    self.update.installed(restart);
-                    self.toast(o.text.lines().next().unwrap_or("Updated").to_string(), false);
-                    if quit {
-                        // the installer replaces this copy: it can't while the window is open
-                        self.leave(Leave::Close);
-                    }
-                }
+                // what comes next (Restart, or closing for the installer) is the same for an
+                // agent's install: `update_panel` takes it from the update module
+                Ok(o) => self.toast(o.text.lines().next().unwrap_or("Updated").to_string(), false),
                 Err(e) => {
                     self.update.busy = false;
                     self.update.error = Some(format!("{}\n→ {}", e.message, e.hint));

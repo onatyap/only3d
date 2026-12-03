@@ -175,7 +175,10 @@ fn curl(args: &[&str]) -> Result<Vec<u8>, ToolError> {
 }
 
 fn fetch() -> Result<Option<Release>, ToolError> {
-    let body = curl(&["-m", "10", "-H", "Accept: application/vnd.github+json", API])?;
+    // ONLY3D_UPDATE_API: another release list in GitHub's format, to test updating end to end
+    // against a local server (tools/update_e2e.sh)
+    let api = std::env::var("ONLY3D_UPDATE_API").unwrap_or_else(|_| API.to_string());
+    let body = curl(&["-m", "10", "-H", "Accept: application/vnd.github+json", &api])?;
     Ok(newest(&String::from_utf8_lossy(&body), current()))
 }
 
@@ -322,8 +325,36 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// The last install done in this process, until the window takes it ([`take_installed`]).
+static DONE: std::sync::Mutex<Option<Installed>> = std::sync::Mutex::new(None);
+/// Wakes the window when an install is done ([`on_installed`]).
+static WAKE: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Call `wake` whenever an install finishes in this process, whoever asked for it (the window's
+/// Update now, or an agent's `update` through the window): the window then takes it with
+/// [`take_installed`] and offers Restart, or closes for the Windows installer.
+pub fn on_installed(wake: impl Fn() + Send + Sync + 'static) {
+    let _ = WAKE.set(Box::new(wake));
+}
+
+/// The install done in this process since the last call, if any.
+pub fn take_installed() -> Option<Installed> {
+    DONE.lock().ok()?.take()
+}
+
+/// Say an install finished: [`install`] calls it (the window's self-test does too, to show what
+/// an agent's install looks like).
+pub fn announce(done: &Installed) {
+    if let Ok(mut d) = DONE.lock() {
+        *d = Some(done.clone());
+    }
+    if let Some(w) = WAKE.get() {
+        w();
+    }
+}
+
 /// What installing did, and what is left to do.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Installed {
     pub version: String,
     /// One or two sentences for the user.
@@ -394,6 +425,7 @@ pub fn install(r: Option<Release>) -> Result<Installed, ToolError> {
     st.latest = None;
     st.installed = out.restart.then(|| r.version.clone());
     store(&st);
+    announce(&out);
     Ok(out)
 }
 
@@ -548,6 +580,15 @@ mod tests {
         assert_eq!(sum_for(sums, "only3d-0.2.1-windows-x64-setup.exe").as_deref(), Some("def456"));
         assert_eq!(sum_for(sums, "other"), None);
         assert_eq!(hex(&Sha256::digest(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    /// An install wakes the window once, whoever asked for it.
+    #[test]
+    fn an_install_is_announced_once() {
+        let done = Installed { version: "9.9.9".into(), message: "installed".into(), restart: true, quit: false };
+        announce(&done);
+        assert_eq!(take_installed(), Some(done));
+        assert_eq!(take_installed(), None);
     }
 
     #[test]

@@ -253,7 +253,6 @@ impl App {
                         theme::dot_chip(ui, "agent link off", p.placeholder);
                     }
                 }
-                self.update.poll();
                 if let Some(text) = self.update.chip() {
                     if theme::dot_chip(ui, &text, p.accent).on_hover_text("A newer only3d: click for what's new and to update").clicked() {
                         self.update.open = !self.update.open;
@@ -749,6 +748,21 @@ impl App {
     /// It opens only when the chip is clicked.
     fn update_panel(&mut self, ctx: &egui::Context) {
         use crate::update::News;
+        // an install just finished, from this panel or an agent's `update`
+        if let Some(done) = self.update.poll() {
+            if self.update.open || done.quit {
+                ctx.request_repaint();
+            }
+            if done.quit {
+                // the Windows installer replaces this copy: it can't while the window is open
+                // (unsaved changes are asked about first)
+                self.toast(format!("The only3d {} installer is open: only3d closes so it can finish.", done.version), false);
+                self.leave(crate::app::Leave::Close);
+            } else if !done.restart {
+                // a .deb: nothing to restart yet, the message says what to run
+                self.toast(done.message.clone(), false);
+            }
+        }
         if !self.update.open {
             return;
         }
@@ -1570,9 +1584,12 @@ impl App {
                         for (n, step) in g.steps.iter().enumerate() {
                             ui.add(egui::Label::new(RichText::new(format!("{}. {step}", n + 1)).size(12.5)).wrap());
                         }
-                        ui.add_space(4.0);
-                        for t in &g.trade_offs {
-                            ui.add(egui::Label::new(RichText::new(format!("• {t}")).size(11.5).color(p.muted)).wrap());
+                        for (head, items) in [("What you gain", &g.gains), ("What you give up", &g.costs)] {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(head).size(12.0).color(p.muted));
+                            for t in items {
+                                ui.add(egui::Label::new(RichText::new(format!("• {t}")).size(11.5).color(p.muted)).wrap());
+                            }
                         }
                         if let Some(c) = check {
                             ui.add_space(6.0);

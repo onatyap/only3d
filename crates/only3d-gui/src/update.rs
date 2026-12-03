@@ -46,14 +46,29 @@ impl UpdateUi {
         u
     }
 
-    /// Re-read the shared state: after the background check, and every few minutes (another
-    /// window or an agent may have checked or installed).
-    pub fn poll(&mut self) {
+    /// Every frame: an install that just finished in this process (the panel's Update now, or an
+    /// agent's `update`), which opens the panel on Restart; otherwise re-read the shared state
+    /// after the background check, and every few minutes (another window may have checked or
+    /// installed).
+    pub fn poll(&mut self) -> Option<update::Installed> {
+        if let Some(done) = update::take_installed() {
+            self.busy = false;
+            self.error = None;
+            self.read();
+            // what it installed, even if the shared state couldn't be written
+            if done.restart {
+                self.news = Some(News::Restart(done.version.clone()));
+            }
+            // the user asked for it (here or through an agent): say what's next
+            self.open = done.restart;
+            return Some(done);
+        }
         // `start` reads first; a window that never started (tests, the demo) keeps what it has
         let due = self.last_read.is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(300));
         if self.fresh.swap(false, Ordering::Relaxed) || (due && !self.busy) {
             self.read();
         }
+        None
     }
 
     fn read(&mut self) {
@@ -80,12 +95,24 @@ impl UpdateUi {
         self.news = None;
         self.open = false;
     }
+}
 
-    /// After `update` with install: true.
-    pub fn installed(&mut self, restart: bool) {
-        self.busy = false;
-        self.error = None;
-        self.read();
-        self.open = restart;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An install finished in this process (an agent's `update` through the window): the next
+    /// frame takes it, shows Restart and opens the panel; the Windows installer's asks to close.
+    #[test]
+    fn an_install_from_anywhere_reaches_the_window() {
+        let mut u = UpdateUi { busy: true, ..Default::default() };
+        assert!(u.poll().is_none());
+        update::announce(&update::Installed { version: "9.9.9".into(), message: String::new(), restart: true, quit: false });
+        let done = u.poll().expect("the install");
+        assert!(done.restart && !done.quit);
+        assert_eq!(u.news, Some(News::Restart("9.9.9".into())));
+        assert!(u.open && !u.busy);
+        assert_eq!(u.chip().as_deref(), Some("Restart for only3d 9.9.9"));
+        assert!(u.poll().is_none(), "taken once");
     }
 }
