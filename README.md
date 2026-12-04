@@ -20,6 +20,23 @@ installer also puts `only3d` on your PATH.
 Then connect your agent: **only3d ▸ Connect an Agent** in the app, or
 `only3d mcp install claude-code` (or codex, gemini, antigravity, opencode, kimi, cursor, skill).
 
+### Or ask your agent
+
+An agent that can run commands on your computer (Claude Code, Codex, Gemini CLI) can install
+only3d and connect itself. Paste this:
+
+> Install only3d from https://github.com/onatyap/only3d/releases (the newest release). Pick the
+> file for my system, check it against SHA256SUMS.txt, and install it without the setup
+> windows (on Windows: run the `-setup.exe` with `/S`; it needs no administrator rights). Then
+> connect yourself with `only3d mcp install <your name>`, using the full path to the installed
+> `only3d` (on Windows `%LOCALAPPDATA%\Programs\only3d\only3d.exe`, since your shell won't have
+> the new PATH yet), and tell me to start a new session.
+
+Tested on Windows (2026-12-04): the installer runs with no clicks, and `claude mcp list`
+shows only3d as connected. A file downloaded from the command line carries no download mark,
+so the unsigned-app warning shouldn't appear. From 0.3.0 on, asking your agent to "update only3d" installs new versions
+too, after you approve.
+
 ### Build from source
 
 ```bash

@@ -31,7 +31,7 @@ slice it right, print it safely, and connect whichever agent you use.
 
 | ID | Journey | Weight | Target | Result | Score |
 |---|---|---|---|---|---|
-| V1 | Install and first run | 5 | Download, install, open, set up, on macOS, Windows and Linux, with no code or Cargo | DMG, Windows installer and zip, AppImage, .deb, tar.gz all install and open (VMs, 2026-11-17). The Windows installer adds `only3d` to PATH and removes it on uninstall (2026-11-18) | 1 |
+| V1 | Install and first run | 5 | Download, install, open, set up, on macOS, Windows and Linux, with no code or Cargo | DMG, Windows installer and zip, AppImage, .deb, tar.gz all install and open (VMs, 2026-11-17). The Windows installer adds `only3d` to PATH and removes it on uninstall (2026-11-18). An agent's unattended install of the released 0.3.0 (download, checksum, `setup.exe /S`, `mcp install claude-code`) works on Windows Server 2025, and `claude mcp list` shows it connected (2026-12-04) | 1 |
 | V2 | An agent designs a part | 7 | Eval suite ≥ 90% passing, no tool errors | 13/13 with the current code (2026-11-18, $4.30). One tool error came from a guessed preset name, now accepted; the other was the eval sandbox blocking a file read | 1 |
 | V3 | Import, check, slice, export | 6 | STL, 3MF, OBJ, STEP and OpenSCAD all reach a slice; the G-code check passes; the same G-code on every OS | All five formats slice (2026-11-18). The tray's G-code is byte-identical on macOS, Windows and Linux (2026-11-17) | 1 |
 | V4 | Estimates you can trust | 4 | Time and grams within ±10% of Bambu Studio on the reference models | Tray −4.5% time, +2% grams; tile −9%, −1%; 1M-triangle organic mesh −1%, −2% (2026-11-26) | 1 |
