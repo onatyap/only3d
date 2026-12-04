@@ -181,6 +181,8 @@ pub struct ThreeMfMeta {
     /// Triangles carry per-face colour painting (`paint_color`), which is imported as the
     /// object's main filament only.
     pub painted: bool,
+    /// The whole `Metadata/project_settings.config` (printer, process and filament settings).
+    pub settings: Option<serde_json::Value>,
 }
 
 fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
@@ -207,6 +209,7 @@ pub fn read_with_meta(bytes: &[u8]) -> Result<(Vec<ImportedObject>, ThreeMfMeta)
                 .enumerate()
                 .map(|(i, c)| FilamentInfo { color: c.chars().take(7).collect::<String>().to_ascii_uppercase(), preset: presets.get(i).cloned(), material: types.get(i).cloned() })
                 .collect();
+            meta.settings = Some(v);
         }
     }
     // model_settings.config: object id → extruder (object level, else its parts by size), and
@@ -458,12 +461,76 @@ fn read_objects(bytes: &[u8]) -> Result<Vec<ImportedObject>> {
 }
 
 pub fn write(objects: &[ImportedObject]) -> Result<Vec<u8>> {
+    write_project(objects, None)
+}
+
+/// What a slicer needs beside the meshes to open a 3MF as a project, not as bare geometry:
+/// the print config and each object's filament, plate and own settings.
+#[derive(Clone, Debug, Default)]
+pub struct ProjectData {
+    /// `Metadata/project_settings.config`: the full flattened config as a JSON object, as Bambu
+    /// Studio writes it (printer, process and every filament: `filament_settings_id`,
+    /// `filament_colour`, `filament_type`... one entry per filament).
+    pub settings: String,
+    /// One per object written, in the same order.
+    pub objects: Vec<ObjectData>,
+    /// Plate names; plate n is `plate_names[n - 1]`.
+    pub plate_names: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ObjectData {
+    /// 1-based filament ("extruder" in Bambu Studio) of the object; parts with a `filament` of
+    /// their own keep it.
+    pub filament: u32,
+    /// 1-based plate.
+    pub plate: u32,
+    /// Per-object overrides as Bambu config keys and values (`wall_loops` = `4`).
+    pub settings: Vec<(String, String)>,
+}
+
+/// Bambu Studio loads a 3MF's settings only when the file says it was written by
+/// "BambuStudio-<version>" (anything else opens as geometry only); 2.0 is old enough to load in
+/// every 2.x release without a "newer version" prompt, and new enough to skip the 1.x upgrades.
+pub const BAMBU_APPLICATION: &str = "BambuStudio-02.00.00.00";
+
+fn xml_esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn push_mesh(model: &mut String, mesh: &Mesh) {
+    model.push_str("   <mesh>\n    <vertices>\n");
+    for p in &mesh.positions {
+        model.push_str(&format!("     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>\n", p.x, p.y, p.z));
+    }
+    model.push_str("    </vertices>\n    <triangles>\n");
+    for t in &mesh.indices {
+        model.push_str(&format!("     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>\n", t[0], t[1], t[2]));
+    }
+    model.push_str("    </triangles>\n   </mesh>\n");
+}
+
+/// A 3MF of `objects`; with `project`, also the Bambu Studio / Orca project files
+/// (`Metadata/project_settings.config`, `Metadata/model_settings.config`) so the slicer keeps
+/// the filaments, process and per-object settings. Multi-part objects are written as one
+/// object whose components are the parts, each with its own filament.
+pub fn write_project(objects: &[ImportedObject], project: Option<&ProjectData>) -> Result<Vec<u8>> {
     let mut model = String::with_capacity(1 << 16);
     model.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>
-<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
- <metadata name="Application">only3d</metadata>
- <resources>
-"#);
+<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02""#);
+    if project.is_some() {
+        model.push_str(&format!(
+            r#" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:only3d="https://github.com/onatyap/only3d">
+ <metadata name="Application">{BAMBU_APPLICATION}</metadata>
+ <metadata name="BambuStudio:3mfVersion">1</metadata>
+ <metadata name="only3d:Generator">only3d {}</metadata>
+"#,
+            env!("CARGO_PKG_VERSION")
+        ));
+    } else {
+        model.push_str(">\n <metadata name=\"Application\">only3d</metadata>\n");
+    }
+    model.push_str(" <resources>\n");
     let colored: Vec<_> = objects.iter().filter_map(|o| o.color).collect();
     if !colored.is_empty() {
         model.push_str("  <basematerials id=\"1000\">\n");
@@ -472,28 +539,66 @@ pub fn write(objects: &[ImportedObject]) -> Result<Vec<u8>> {
         }
         model.push_str("  </basematerials>\n");
     }
+    // project files: each object sits at its footprint's centre (the build item's transform)
+    // with its mesh around the origin, as slicers keep them; multi-part objects are components
+    let mut next_id = 1u32;
     let mut ci = 0;
-    for (i, o) in objects.iter().enumerate() {
-        let name = o.name.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+    // (object id, item translation, part ids)
+    let mut written: Vec<(u32, Vec3, Vec<u32>)> = Vec::new();
+    for o in objects {
+        let name = xml_esc(&o.name);
         let mat = if o.color.is_some() {
             ci += 1;
             format!(" pid=\"1000\" pindex=\"{}\"", ci - 1)
         } else {
             String::new()
         };
-        model.push_str(&format!("  <object id=\"{}\" type=\"model\" name=\"{}\"{}>\n   <mesh>\n    <vertices>\n", i + 1, name, mat));
-        for p in &o.mesh.positions {
-            model.push_str(&format!("     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>\n", p.x, p.y, p.z));
+        if project.is_none() {
+            model.push_str(&format!("  <object id=\"{next_id}\" type=\"model\" name=\"{name}\"{mat}>\n"));
+            push_mesh(&mut model, &o.mesh);
+            model.push_str("  </object>\n");
+            written.push((next_id, Vec3::ZERO, Vec::new()));
+            next_id += 1;
+            continue;
         }
-        model.push_str("    </vertices>\n    <triangles>\n");
-        for t in &o.mesh.indices {
-            model.push_str(&format!("     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>\n", t[0], t[1], t[2]));
+        let b = o.mesh.bounds();
+        let at = Vec3::new((b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, 0.0);
+        let local = |m: &Mesh| {
+            let mut m = m.clone();
+            m.translate(-at);
+            m
+        };
+        if o.parts.is_empty() {
+            model.push_str(&format!("  <object id=\"{next_id}\" type=\"model\" name=\"{name}\"{mat}>\n"));
+            push_mesh(&mut model, &local(&o.mesh));
+            model.push_str("  </object>\n");
+            written.push((next_id, at, vec![next_id]));
+            next_id += 1;
+        } else {
+            let mut ids = Vec::new();
+            for p in &o.parts {
+                model.push_str(&format!("  <object id=\"{next_id}\" type=\"model\" name=\"{}\">\n", xml_esc(&p.name)));
+                push_mesh(&mut model, &local(&p.mesh));
+                model.push_str("  </object>\n");
+                ids.push(next_id);
+                next_id += 1;
+            }
+            model.push_str(&format!("  <object id=\"{next_id}\" type=\"model\" name=\"{name}\"{mat}>\n   <components>\n"));
+            for id in &ids {
+                model.push_str(&format!("    <component objectid=\"{id}\"/>\n"));
+            }
+            model.push_str("   </components>\n  </object>\n");
+            written.push((next_id, at, ids));
+            next_id += 1;
         }
-        model.push_str("    </triangles>\n   </mesh>\n  </object>\n");
     }
     model.push_str(" </resources>\n <build>\n");
-    for i in 0..objects.len() {
-        model.push_str(&format!("  <item objectid=\"{}\"/>\n", i + 1));
+    for (id, at, _) in &written {
+        if project.is_some() {
+            model.push_str(&format!("  <item objectid=\"{id}\" transform=\"{}\" printable=\"1\"/>\n", format_transform(&Mat4::from_translation(*at))));
+        } else {
+            model.push_str(&format!("  <item objectid=\"{id}\"/>\n"));
+        }
     }
     model.push_str(" </build>\n</model>\n");
 
@@ -508,9 +613,54 @@ pub fn write(objects: &[ImportedObject]) -> Result<Vec<u8>> {
         w(&mut z, "[Content_Types].xml", CONTENT_TYPES.as_bytes())?;
         w(&mut z, "_rels/.rels", RELS.as_bytes())?;
         w(&mut z, "3D/3dmodel.model", model.as_bytes())?;
+        if let Some(pd) = project {
+            w(&mut z, "Metadata/project_settings.config", pd.settings.as_bytes())?;
+            w(&mut z, "Metadata/model_settings.config", model_settings(objects, &written, pd).as_bytes())?;
+        }
         z.finish().map_err(|e| perr(e.to_string()))?;
     }
     Ok(buf.into_inner())
+}
+
+/// `Metadata/model_settings.config`: each object's name, filament and own settings, its parts'
+/// filaments, and which plate it is on.
+fn model_settings(objects: &[ImportedObject], written: &[(u32, Vec3, Vec<u32>)], pd: &ProjectData) -> String {
+    const IDENTITY: &str = "1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1";
+    let mut ms = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
+    for (k, (o, (id, _, parts))) in objects.iter().zip(written).enumerate() {
+        let od = pd.objects.get(k).cloned().unwrap_or_default();
+        let filament = od.filament.max(1);
+        ms.push_str(&format!("  <object id=\"{id}\">\n    <metadata key=\"name\" value=\"{}\"/>\n    <metadata key=\"extruder\" value=\"{filament}\"/>\n", xml_esc(&o.name)));
+        for (key, v) in &od.settings {
+            ms.push_str(&format!("    <metadata key=\"{}\" value=\"{}\"/>\n", xml_esc(key), xml_esc(v)));
+        }
+        let bodies: Vec<(&str, &Mesh, u32)> =
+            if o.parts.is_empty() { vec![(o.name.as_str(), &o.mesh, filament)] } else { o.parts.iter().map(|p| (p.name.as_str(), &p.mesh, p.filament.unwrap_or(filament))).collect() };
+        for ((name, mesh, f), pid) in bodies.into_iter().zip(parts) {
+            ms.push_str(&format!(
+                "    <part id=\"{pid}\" subtype=\"normal_part\">\n      <metadata key=\"name\" value=\"{}\"/>\n      <metadata key=\"matrix\" value=\"{IDENTITY}\"/>\n      <metadata key=\"extruder\" value=\"{f}\"/>\n      <mesh_stat face_count=\"{}\" edges_fixed=\"0\" degenerate_facets=\"0\" facets_removed=\"0\" facets_reversed=\"0\" backwards_edges=\"0\"/>\n    </part>\n",
+                xml_esc(name),
+                mesh.triangle_count()
+            ));
+        }
+        ms.push_str("  </object>\n");
+    }
+    let plates = pd.objects.iter().map(|o| o.plate.max(1)).max().unwrap_or(1).max(pd.plate_names.len() as u32);
+    let mut identify = 100u32;
+    for n in 1..=plates {
+        let name = pd.plate_names.get(n as usize - 1).cloned().unwrap_or_default();
+        ms.push_str(&format!("  <plate>\n    <metadata key=\"plater_id\" value=\"{n}\"/>\n    <metadata key=\"plater_name\" value=\"{}\"/>\n    <metadata key=\"locked\" value=\"false\"/>\n", xml_esc(&name)));
+        for (k, (id, _, _)) in written.iter().enumerate() {
+            if pd.objects.get(k).map(|o| o.plate.max(1)).unwrap_or(1) != n {
+                continue;
+            }
+            identify += 1;
+            ms.push_str(&format!("    <model_instance>\n      <metadata key=\"object_id\" value=\"{id}\"/>\n      <metadata key=\"instance_id\" value=\"0\"/>\n      <metadata key=\"identify_id\" value=\"{identify}\"/>\n    </model_instance>\n"));
+        }
+        ms.push_str("  </plate>\n");
+    }
+    ms.push_str("</config>\n");
+    ms
 }
 
 pub const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -578,6 +728,69 @@ mod tests {
         assert_eq!(back[0].name, "cube & co");
         assert_eq!(back[0].color, Some([10, 200, 30]));
         assert!((back[0].mesh.volume() - 1000.0).abs() < 1e-3);
+    }
+
+    /// A project 3MF keeps its print config, each object's filament (and each part's), its
+    /// plate and its own settings, the way Bambu Studio reads them back.
+    #[test]
+    fn project_roundtrip() {
+        let mut cube = shapes::cuboid(Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        cube.translate(Vec3::new(100.0, 120.0, 0.0));
+        let mut lip = shapes::cuboid(Vec3::new(4.0, 4.0, 4.0)).unwrap();
+        lip.translate(Vec3::new(200.0, 50.0, 10.0));
+        let mut body = shapes::cuboid(Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        body.translate(Vec3::new(200.0, 50.0, 0.0));
+        let mut whole = body.clone();
+        whole.append(&lip);
+        let objs = vec![
+            ImportedObject { name: "diffuser".into(), mesh: cube, color: None, parts: Vec::new() },
+            ImportedObject {
+                name: "orchid".into(),
+                mesh: whole,
+                color: None,
+                parts: vec![
+                    ImportedPart { id: 0, name: "petals".into(), mesh: body, filament: Some(1) },
+                    ImportedPart { id: 0, name: "lip".into(), mesh: lip, filament: Some(2) },
+                ],
+            },
+        ];
+        let settings = serde_json::json!({
+            "filament_settings_id": ["Bambu PETG Basic @BBL H2D 0.4 nozzle", "Bambu PLA Basic @BBL H2D"],
+            "filament_colour": ["#FFFFFF", "#F4A0C0"],
+            "filament_type": ["PETG", "PLA"],
+            "print_settings_id": "0.20mm Standard @BBL H2D",
+            "brim_type": "outer_only",
+            "wall_loops": "3"
+        });
+        let pd = ProjectData {
+            settings: settings.to_string(),
+            objects: vec![
+                ObjectData { filament: 1, plate: 1, settings: vec![("wall_loops".into(), "5".into())] },
+                ObjectData { filament: 1, plate: 2, settings: Vec::new() },
+            ],
+            plate_names: vec!["Shade".into(), "Flower".into()],
+        };
+        let bytes = write_project(&objs, Some(&pd)).unwrap();
+        let (back, meta) = read_with_meta(&bytes).unwrap();
+        assert_eq!(meta.settings.as_ref(), Some(&settings), "the config comes back whole");
+        assert_eq!(meta.filaments.iter().map(|f| (f.material.as_deref(), f.color.as_str())).collect::<Vec<_>>(), vec![(Some("PETG"), "#FFFFFF"), (Some("PLA"), "#F4A0C0")]);
+        assert_eq!(meta.object_filaments, vec![Some(1), Some(1)]);
+        assert_eq!(meta.object_extra_filaments, vec![vec![], vec![2]]);
+        assert_eq!(meta.object_plates, vec![Some(1), Some(2)]);
+        assert_eq!(back.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), vec!["diffuser", "orchid"]);
+        assert_eq!(back[1].parts.iter().map(|p| (p.name.as_str(), p.filament)).collect::<Vec<_>>(), vec![("petals", Some(1)), ("lip", Some(2))]);
+        // placed where they were (the item transform puts the centred mesh back)
+        let b = back[0].mesh.bounds();
+        assert!((b.min.x - 95.0).abs() < 1e-3 && (b.min.y - 115.0).abs() < 1e-3 && b.min.z.abs() < 1e-3, "{b:?}");
+        assert!((back[1].mesh.bounds().max.z - 14.0).abs() < 1e-3);
+        // what makes Bambu Studio load the settings, and the object's own ones
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut model = String::new();
+        zip.by_name("3D/3dmodel.model").unwrap().read_to_string(&mut model).unwrap();
+        assert!(model.contains(&format!("<metadata name=\"Application\">{BAMBU_APPLICATION}</metadata>")), "{model}");
+        let mut ms = String::new();
+        zip.by_name("Metadata/model_settings.config").unwrap().read_to_string(&mut ms).unwrap();
+        assert!(ms.contains("<metadata key=\"wall_loops\" value=\"5\"/>") && ms.contains("value=\"Flower\""), "{ms}");
     }
 
     #[test]
