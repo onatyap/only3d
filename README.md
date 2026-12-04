@@ -25,17 +25,77 @@ Then connect your agent: **only3d ▸ Connect an Agent** in the app, or
 An agent that can run commands on your computer (Claude Code, Codex, Gemini CLI) can install
 only3d and connect itself. Paste this:
 
-> Install only3d from https://github.com/onatyap/only3d/releases (the newest release). Pick the
-> file for my system, check it against SHA256SUMS.txt, and install it without the setup
-> windows (on Windows: run the `-setup.exe` with `/S`; it needs no administrator rights). Then
-> connect yourself with `only3d mcp install <your name>`, using the full path to the installed
-> `only3d` (on Windows `%LOCALAPPDATA%\Programs\only3d\only3d.exe`, since your shell won't have
-> the new PATH yet), and tell me to start a new session.
+```text
+Install only3d for me from https://github.com/onatyap/only3d/releases (the newest release),
+check the download against SHA256SUMS.txt, and connect yourself to it with
+`only3d mcp install`. Tell me if anything needs my password or a click.
+```
 
-Tested on Windows (2026-12-04): the installer runs with no clicks, and `claude mcp list`
-shows only3d as connected. A file downloaded from the command line carries no download mark,
-so the unsigned-app warning shouldn't appear. From 0.3.0 on, asking your agent to "update only3d" installs new versions
-too, after you approve.
+The prompts below give your agent more to go on for each system. They suggest a route rather
+than insist on one, so the agent can still adapt to your machine.
+
+<details>
+<summary>macOS</summary>
+
+```text
+Install only3d from https://github.com/onatyap/only3d/releases (the newest release).
+- The file to use is only3d-<version>-macos-universal.dmg (Apple silicon and Intel). Check it
+  against the release's SHA256SUMS.txt before opening it.
+- Mounting it with `hdiutil attach -nobrowse` and copying only3d.app into /Applications with
+  `ditto` works without the drag-and-drop window. If /Applications isn't writable,
+  ~/Applications is fine. Detach the disk image afterwards.
+- The program inside is /Applications/only3d.app/Contents/MacOS/only3d. Use that full path to
+  connect yourself: `<that path> mcp install <your name>` (claude-code, codex, gemini, cursor…).
+- The app isn't signed with an Apple Developer ID yet. A copy downloaded from the command line
+  usually opens anyway; if macOS blocks it, tell me to allow it in System Settings ▸ Privacy &
+  Security ▸ Open Anyway rather than changing security settings yourself.
+- Then tell me to start a new session so your only3d tools load.
+```
+
+</details>
+
+<details>
+<summary>Windows</summary>
+
+```text
+Install only3d from https://github.com/onatyap/only3d/releases (the newest release).
+- The file to use is only3d-<version>-windows-x64-setup.exe, or -windows-arm64-setup.exe on an
+  ARM PC. Check it against the release's SHA256SUMS.txt (Get-FileHash) before running it.
+- The installer runs without any windows when started with /S, and needs no administrator
+  rights: Start-Process <file> -ArgumentList '/S' -Wait. It installs into
+  %LOCALAPPDATA%\Programs\only3d and adds that folder to my PATH for new terminals.
+- Your current shell won't see the new PATH, so use the full path to connect yourself:
+  & "$env:LOCALAPPDATA\Programs\only3d\only3d.exe" mcp install <your name>
+  (claude-code, codex, gemini, cursor…).
+- Then tell me to start a new session so your only3d tools load.
+```
+
+</details>
+
+<details>
+<summary>Linux</summary>
+
+```text
+Install only3d from https://github.com/onatyap/only3d/releases (the newest release), and check
+the download against the release's SHA256SUMS.txt.
+- On Debian or Ubuntu the .deb is the simplest: only3d-<version>-linux-amd64.deb, or -arm64.deb
+  on ARM. Installing it needs my password (`sudo apt install ./<file>`), so give me that command
+  to run rather than running sudo yourself. It puts only3d at /usr/bin/only3d.
+- Without sudo, the AppImage (x86_64 only) works from ~/.local/bin: download it there, make it
+  executable, and use it as only3d. If it won't start (some systems lack FUSE), the .tar.gz
+  (x86_64 or aarch64) holds the plain program to put in ~/.local/bin instead.
+- Connect yourself with the full path of the program you installed:
+  <path> mcp install <your name> (claude-code, codex, gemini, cursor…).
+- Then tell me to start a new session so your only3d tools load.
+```
+
+</details>
+
+Tested on Windows (2026-12-04): the installer runs with no clicks, and `claude mcp list` shows
+only3d as connected. A file downloaded from the command line carries no download mark, so the
+unsigned-app warning shouldn't appear. The macOS and Linux prompts follow the same packages but
+haven't been run end to end by an agent yet. From 0.3.0 on, asking your agent to "update only3d"
+installs new versions too, after you approve.
 
 ### Build from source
 
