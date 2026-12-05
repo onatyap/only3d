@@ -3140,9 +3140,24 @@ fn export_one(s: &mut Studio, path: &std::path::Path, ids: Option<&[String]>, al
                 if !pd.all_slots {
                     list.iter_mut().flat_map(|o| o.parts.iter_mut()).for_each(|p| p.filament = Some(1));
                 }
-                (Some(pd.data), format!(" with its print settings ({}, {} filament{}) for Bambu Studio or Orca", s.project.process.preset, n, if n == 1 { "" } else { "s" }))
+                let left = if pd.unmapped.is_empty() { String::new() } else { format!(". Not carried over (set them in the slicer): {}", pd.unmapped.join(", ")) };
+                (Some(pd.data), format!(" with its print settings ({}, {} filament{}) for Bambu Studio or Orca{left}", s.project.process.preset, n, if n == 1 { "" } else { "s" }))
             }
-            Err(e) => (None, format!(" (geometry only: {e})")),
+            Err(e) => {
+                // geometry only: each part its own object, in its filament's colour, as before
+                list = std::mem::take(&mut list)
+                    .into_iter()
+                    .flat_map(|o| {
+                        if o.parts.is_empty() {
+                            vec![o]
+                        } else {
+                            let name = o.name;
+                            o.parts.into_iter().map(|p| only3d_geom::io::ImportedObject { name: format!("{name} · {}", p.name), mesh: p.mesh, color: p.filament.and_then(colour), parts: Vec::new() }).collect()
+                        }
+                    })
+                    .collect();
+                (None, format!(" (geometry only: {e})"))
+            }
         };
         let bytes = only3d_geom::io::threemf::write_project(&list, project.as_ref()).map_err(|e| ToolError::new("export_failed", e.to_string(), "check the objects with `check`"))?;
         std::fs::write(path, bytes).map_err(|e| ToolError::new("io_error", format!("{}: {e}", path.display()), "check the folder exists"))?;
@@ -3172,26 +3187,66 @@ struct ThreeMfProject {
     /// The config lists every project slot (otherwise just the one filament the plate prints,
     /// as filament 1).
     all_slots: bool,
+    /// Object settings with no Bambu Studio equivalent (left out of the file).
+    unmapped: Vec<String>,
 }
 
 /// The config Bambu Studio needs to open exported objects as a project: the same flattened
 /// printer, process and filament settings the slicer uses (with the project's overrides),
 /// each object's filament, plate and own settings. Errors say why the file is geometry only.
 fn threemf_project(s: &Studio, objects: &[only3d_model::EvaluatedObject], all_plates: bool) -> Result<ThreeMfProject, String> {
-    let setup = s.machine.setup(&s.project, objects).map_err(|e| e.message)?;
+    let setup = match s.machine.setup(&s.project, objects) {
+        Ok(x) => x,
+        // plates print one at a time: when their objects together don't plan as one print
+        // (each filament on a nozzle that reaches all of its objects), give each automatic
+        // filament the nozzle that reaches its objects on every plate (H2D: left x 0–325,
+        // right x 25–350), as each plate's own print would
+        Err(e) if all_plates => {
+            let mut p = s.project.clone();
+            for (i, f) in p.filaments.iter_mut().enumerate().filter(|(_, f)| f.nozzle == only3d_model::NozzleSel::Auto) {
+                let slot = i as u32 + 1;
+                let spans: Vec<(f32, f32)> = objects
+                    .iter()
+                    .flat_map(|o| if o.parts.is_empty() { vec![(o.filament, o.report.bounds)] } else { o.parts.iter().map(|q| (q.filament, q.mesh.bounds())).collect() })
+                    .filter(|(k, _)| *k == slot)
+                    .map(|(_, b)| (b.min.x, b.max.x))
+                    .collect();
+                if spans.iter().all(|(lo, hi)| *lo >= 25.0 - 0.01 && *hi <= 350.0 + 0.01) {
+                    f.nozzle = only3d_model::NozzleSel::Right;
+                } else if spans.iter().all(|(lo, hi)| *lo >= -0.01 && *hi <= 325.0 + 0.01) {
+                    f.nozzle = only3d_model::NozzleSel::Left;
+                }
+            }
+            s.machine.setup(&p, objects).map_err(|_| e.message)?
+        }
+        Err(e) => return Err(e.message),
+    };
     let text = setup.project_settings.ok_or("no Bambu presets to describe the print settings")?;
     let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let cfg = v.as_object().map(only3d_profiles::Config::from_json_object).ok_or("the print settings are not a JSON object")?;
+    let mut cfg = v.as_object().map(only3d_profiles::Config::from_json_object).ok_or("the print settings are not a JSON object")?;
     // one filament per project slot, or (a plate printing one filament) just that one
     let n = cfg.len_of("filament_settings_id").unwrap_or(1).max(1);
     let all_slots = n == s.project.filaments.len();
     let slot = |f: u32| if all_slots { f } else { 1 };
+    // filament choices inside the config follow the same numbering (0 stays "the part's own")
+    let renumber = |c: &mut only3d_profiles::Config| {
+        if !all_slots {
+            for k in ["support_filament", "support_interface_filament"] {
+                if c.get_i64(k).is_some_and(|x| x > 0) {
+                    c.insert(k, "1");
+                }
+            }
+        }
+    };
+    renumber(&mut cfg);
     let mut out = Vec::new();
+    let mut unmapped: Vec<String> = Vec::new();
     for o in objects {
         let mut own = Vec::new();
         if let Some(ob) = s.project.object(&o.id).filter(|ob| !ob.settings.is_empty()) {
             let mut c = cfg.clone();
-            let _ = crate::bambu_export::map_overrides(&ob.settings, &mut c, &mut []);
+            unmapped.extend(crate::bambu_export::map_overrides(&ob.settings, &mut c, &mut []));
+            renumber(&mut c);
             for (k, val) in c.iter() {
                 if let (only3d_profiles::ConfigValue::Scalar(x), false) = (val, cfg.get(k) == Some(val)) {
                     own.push((k.to_string(), x.clone()));
@@ -3200,9 +3255,12 @@ fn threemf_project(s: &Studio, objects: &[only3d_model::EvaluatedObject], all_pl
         }
         out.push(only3d_geom::io::threemf::ObjectData { filament: slot(o.filament), plate: if all_plates { o.plate } else { 1 }, settings: own });
     }
+    unmapped.sort();
+    unmapped.dedup();
     let plate_names = if all_plates { (1..=s.project.plate_count()).map(|k| s.project.plate_name(k)).collect() } else { vec![s.project.plate_name(s.plate)] };
-    let data = only3d_geom::io::threemf::ProjectData { settings: text, objects: out, plate_names };
-    Ok(ThreeMfProject { data, filaments: n, all_slots })
+    let settings = serde_json::to_string_pretty(&cfg.to_json()).map_err(|e| e.to_string())?;
+    let data = only3d_geom::io::threemf::ProjectData { settings, objects: out, plate_names };
+    Ok(ThreeMfProject { data, filaments: n, all_slots, unmapped })
 }
 
 /// The project and the model files it imports, in one zip: `<name>.only3d.json` plus
@@ -3655,9 +3713,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Studio::new();
         s.call("set_filament", json!({"slot": 2, "preset": "Bambu PETG Basic @BBL H2D", "color": "#FFFFFF"}), Actor::User).unwrap();
-        s.call("set_process", json!({"overrides": {"brim_width": 5, "wall_loops": 4}}), Actor::User).unwrap();
+        s.call("set_process", json!({"overrides": {"brim_width": 5, "wall_loops": 4, "support": true, "support_interface_filament": 2}}), Actor::User).unwrap();
         s.call("add_object", json!({"id": "diffuser", "name": "Orchid diffuser", "shape": {"type": "cylinder", "r": 30, "h": 40}, "position": [175, 160], "filament": 2}), Actor::User).unwrap();
-        s.call("update_object", json!({"id": "diffuser", "settings": {"infill_density": 0.4}}), Actor::User).unwrap();
+        s.call("update_object", json!({"id": "diffuser", "settings": {"infill_density": 0.4, "brim_gap": 0.3}}), Actor::User).unwrap();
         let read = |s: &mut Studio, name: &str| {
             let path = dir.join(name);
             let r = s.call("export", json!({"path": path}), Actor::User);
@@ -3675,6 +3733,7 @@ mod tests {
         assert_eq!(cfg["brim_type"], "outer_only");
         assert_eq!(cfg["brim_width"], "5");
         assert_eq!(cfg["wall_loops"], "4");
+        assert_eq!(cfg["support_interface_filament"], "1", "slot 2 is the file's filament 1");
         assert_eq!(cfg["print_settings_id"], json!(s.project.process.preset));
         assert_eq!(objs[0].name, "Orchid diffuser");
         let b = objs[0].mesh.bounds();
@@ -3683,6 +3742,7 @@ mod tests {
         let mut ms = String::new();
         std::io::Read::read_to_string(&mut z.by_name("Metadata/model_settings.config").unwrap(), &mut ms).unwrap();
         assert!(ms.contains("<metadata key=\"sparse_infill_density\" value=\"40%\"/>"), "the object's own setting: {ms}");
+        assert!(ms.contains("<metadata key=\"brim_object_gap\" value=\"0.3\"/>"), "{ms}");
 
         // two filaments: every slot is listed and each object keeps its own
         s.call("add_object", json!({"id": "base", "shape": {"type": "box", "size": [20, 20, 5]}, "position": [80, 80], "filament": 1}), Actor::User).unwrap();
@@ -3691,6 +3751,43 @@ mod tests {
         assert_eq!(cfg["filament_settings_id"].as_array().unwrap().len(), 2);
         assert_eq!(meta.filaments.iter().map(|f| f.material.clone().unwrap_or_default()).collect::<Vec<_>>(), vec!["PLA", "PETG"]);
         assert_eq!(meta.object_filaments, vec![Some(2), Some(1)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Plates print one at a time: a filament that only one nozzle reaches on its plate still
+    /// gets its print settings when the plates go into one file together. Without presets the
+    /// file is geometry only, and a multi-part object keeps its parts as objects.
+    #[test]
+    fn exported_3mf_across_plates_and_without_presets() {
+        if crate::bambu::store().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("o3d_3mf_plates_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Studio::new();
+        s.call("set_filament", json!({"slot": 2, "preset": "Bambu PLA Basic @BBL H2D", "color": "#FF0000"}), Actor::User).unwrap();
+        // only the left nozzle reaches x 2–22, only the right one x 330–350
+        s.call("add_object", json!({"id": "left", "shape": {"type": "box", "size": [20, 20, 5]}, "position": [12, 100], "filament": 1}), Actor::User).unwrap();
+        s.call("plate", json!({"action": "add"}), Actor::User).unwrap();
+        s.call("add_object", json!({"id": "right", "shape": {"type": "box", "size": [20, 20, 5]}, "position": [340, 100], "filament": 2, "parts": [{"shape": {"type": "box", "size": [4, 4, 8]}, "filament": 2}]}), Actor::User).unwrap();
+        s.call("plate", json!({"action": "move", "plate": 2, "ids": ["right"]}), Actor::User).unwrap();
+        let path = dir.join("plates.3mf");
+        let r = s.call("export", json!({"path": path, "all_plates": true}), Actor::User).unwrap();
+        assert_eq!(r.data["settings"], true, "{}", r.text);
+        let (objs, meta) = only3d_geom::io::threemf::read_with_meta(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(meta.object_plates, vec![Some(1), Some(2)]);
+        assert_eq!(meta.object_filaments, vec![Some(1), Some(2)]);
+        assert_eq!(objs[1].parts.len(), 2, "the part stays a part");
+        assert_eq!(meta.settings.unwrap()["filament_map"], json!(["1", "2"]), "slot 1 on the left nozzle, slot 2 on the right");
+
+        s.machine = Box::new(crate::machine::DefaultProvider);
+        let path = dir.join("bare.3mf");
+        let r = s.call("export", json!({"path": path, "all_plates": true}), Actor::User).unwrap();
+        assert_eq!(r.data["settings"], false, "{}", r.text);
+        assert!(r.text.contains("geometry only"), "{}", r.text);
+        let (objs, meta) = only3d_geom::io::threemf::read_with_meta(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(meta.settings.is_none());
+        assert_eq!(objs.len(), 3, "each part its own object: {:?}", objs.iter().map(|o| &o.name).collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
