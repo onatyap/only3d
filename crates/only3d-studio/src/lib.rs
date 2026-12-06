@@ -24,6 +24,7 @@ pub mod approval;
 pub mod arrange;
 pub mod events;
 pub mod fit;
+pub mod generators;
 pub mod printer;
 pub mod render;
 pub mod specs;

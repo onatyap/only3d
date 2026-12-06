@@ -2073,7 +2073,7 @@ impl App {
     }
 
     pub fn import_dialog(&mut self) {
-        if let Some(ps) = rfd::FileDialog::new().set_title("Import model").add_filter("Models", &["stl", "3mf", "obj", "step", "stp", "scad"]).pick_files() {
+        if let Some(ps) = rfd::FileDialog::new().set_title("Import model").add_filter("Models", &["stl", "3mf", "obj", "step", "stp", "scad", "py"]).pick_files() {
             self.import_paths(ps);
         }
     }

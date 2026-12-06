@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Generators:** `generate` runs a parametric generator and adds what it makes as objects whose
+  values can be changed and run again (`set_params` with `object`, or the Parameters panel). Two
+  are built in, a vase and a two-part table lamp, and any CadQuery or build123d script works as
+  it is: its top-level assignments are the parameters and what it shows is the result, with
+  names and colours kept. Nothing ships with only3d: a pinned uv, Python and the pinned packages
+  are fetched into `~/.only3d/generators` the first time. A generator is third-party code, so the
+  user adds each one once (`generators` with `action: "add"`; an agent's request is shown for
+  approval with the script and what it fetches), and a changed script needs adding again.
+  `generators` also lists them and takes one out. The manifest format is in `generators/README.md`.
+
 ## 0.3.0 (2026-12-03)
 
 Gyroid infill and Arachne walls, updates in one step, printers that refuse only3d's commands

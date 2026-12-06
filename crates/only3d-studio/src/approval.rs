@@ -3,7 +3,7 @@
 //! Some calls start or stop machine motion or destroy data on the printer: starting a print,
 //! stopping one, skipping objects, deleting printer files, loading/unloading filament, heating
 //! the nozzle or bed (even on an idle printer), drying filament in an AMS, changing heat or fans
-//! mid-print. Turning a heater off or stopping drying needs no approval. When an *agent* makes one of these calls (over MCP or the live socket),
+//! mid-print, and adding a generator (third-party code that then runs on this computer). Turning a heater off or stopping drying needs no approval. When an *agent* makes one of these calls (over MCP or the live socket),
 //! the user is asked: in the only3d window when one is open, otherwise through the agent's
 //! own app (MCP elicitation). An agent passing `confirm: true` is not enough on its own: it only
 //! asks for the action; the user's answer decides it.
@@ -74,6 +74,11 @@ pub fn gate(tool: &str, args: &Value) -> Option<String> {
         },
         "printer_alert" if !matches!(s("action").as_str(), "" | "list") => Some(format!("Answer the printer's alert: {}{printer}", s("action"))),
         "printer_nozzle" => Some(format!("Switch to the {} nozzle{printer} (the toolhead moves)", s("side"))),
+        // a generator is third-party code that runs on the user's computer
+        "generators" if s("action") == "add" && confirm => {
+            let which = [args.get("tool"), args.get("path")].into_iter().flatten().find_map(Value::as_str).unwrap_or("?");
+            Some(format!("Add the generator '{which}' (it runs code on this computer)"))
+        }
         // replacing the app itself is the user's call
         "update" if args.get("install").and_then(Value::as_bool) == Some(true) => {
             Some(format!("Update only3d to {}", crate::update::known().map(|r| r.version).unwrap_or_else(|| "the newest version".into())))
@@ -169,6 +174,16 @@ pub fn prepare(tool: &str, args: &Value, requester: &str, call: &mut dyn FnMut(&
         let status = call("printer_status", json!({"name": args.get("name")})).map(|o| o.text).unwrap_or_default();
         let plan_text = pre.data.get("plan").and_then(Value::as_str).unwrap_or(&pre.text);
         (format!("{plan_text}\n\n{status}"), Vec::new())
+    } else if tool == "generators" {
+        // what it would fetch and run (and the script itself, when it isn't one of ours); a
+        // generator that is already added needs no second yes
+        let mut dry = args.clone();
+        dry["confirm"] = json!(false);
+        let pre = call("generators", dry)?;
+        match pre.data.get("plan").and_then(Value::as_str) {
+            Some(plan) => (plan.to_string(), Vec::new()),
+            None => return Ok(None),
+        }
     } else {
         let status = call("printer_status", json!({"name": args.get("name")})).map(|o| o.text).unwrap_or_else(|e| format!("(printer status unavailable: {})", e.message));
         (format!("{status}\n\nRequest: {tool} {}", serde_json::to_string(args).unwrap_or_default()), Vec::new())
@@ -228,7 +243,7 @@ pub fn finish(
         Decision::Approved => {
             note(&format!("approved for {requester}: {title}"), true);
             let mut a = args;
-            if matches!(tool, "print" | "printer_control" | "printer_skip_objects" | "printer_file" | "printer_set" | "printer_ams") {
+            if matches!(tool, "print" | "printer_control" | "printer_skip_objects" | "printer_file" | "printer_set" | "printer_ams" | "generators") {
                 a["confirm"] = json!(true);
             }
             let mut out = call(tool, a)?;
@@ -447,6 +462,27 @@ mod tests {
         // planned once without confirm, then sent once with it
         let confirms: Vec<&Value> = sent.iter().filter(|(t, _)| t == "printer_ams").map(|(_, a)| &a["confirm"]).collect();
         assert_eq!(confirms, vec![&json!(false), &json!(true)]);
+    }
+
+    #[test]
+    fn adding_a_generator_needs_the_user_and_shows_what_would_run() {
+        assert!(gate("generators", &json!({"action": "add", "tool": "vase"})).is_none(), "asking what it would add is free");
+        assert!(gate("generators", &json!({"action": "add", "path": "x.py", "confirm": true})).unwrap().contains("'x.py'"));
+        assert!(gate("generate", &json!({"tool": "vase"})).is_none() && gate("generators", &json!({"action": "remove", "tool": "vase", "confirm": true})).is_none() && gate("generators", &json!({"confirm": true})).is_none());
+        let mut calls: Vec<Value> = Vec::new();
+        let mut call = |_: &str, a: Value| {
+            calls.push(a.clone());
+            Ok(if a["confirm"] == json!(true) { ToolOutput::text("Added 'Vase'") } else { ToolOutput::text("plan").with_data(json!({"plan": "Adding 'Vase' lets only3d run this script"})) })
+        };
+        let req = prepare("generators", &json!({"action": "add", "tool": "vase", "confirm": true}), "an agent", &mut call).unwrap().unwrap();
+        assert!(req.details.contains("lets only3d run this script"), "{}", req.details);
+        // the plan was read without confirm; denied, nothing more is called
+        let e = finish(&req, json!({"action": "add", "tool": "vase", "confirm": true}), Decision::Denied, &mut call, &mut |_, _| {}).unwrap_err();
+        assert_eq!(e.code, "denied_by_user");
+        assert_eq!(calls, vec![json!({"action": "add", "tool": "vase", "confirm": false})]);
+        // already added: there is no plan, so nobody is asked
+        let mut added = |_: &str, _: Value| Ok(ToolOutput::text("'Vase' is already added."));
+        assert!(prepare("generators", &json!({"action": "add", "tool": "vase", "confirm": true}), "an agent", &mut added).unwrap().is_none());
     }
 
     #[test]

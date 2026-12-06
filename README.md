@@ -121,6 +121,8 @@ machine G-code for your printer.
   parameters, so changing one value updates the whole model.
 - **Import** STL, OBJ, 3MF, STEP or OpenSCAD. A `.scad` file's variables become editable
   parameters (needs OpenSCAD).
+- **Generators:** a parametric vase and lamp, or your own CadQuery or build123d script, with
+  sliders for its parameters. What they run on is fetched on first use, after you approve it.
 - **Export** STL, OBJ, 3MF, `.scad`, `.gcode.3mf`, or a Bambu Studio project.
 - **Printer actions** (start, stop, filament, heaters) wait for you to approve them in the app.
 

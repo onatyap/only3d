@@ -153,6 +153,19 @@ variables, each object a module, placed as on the plate. Shapes OpenSCAD has no 
 (Push/Pull steps, meshes from STEP or 3MF objects) go in as polyhedra, or STL files beside the
 .scad when big. The result names them.
 
+## Generators
+
+`generators` lists parametric generators: built-in ones (`vase`, `lamp`) and any CadQuery or
+build123d script by `path`. `generate {"tool": "vase", "params": {"height": 180}}` runs one and
+adds its results as objects (a lamp gives a base and a shade, each in its own colour). To change
+one, call `set_params` with `object` and the new values: it runs again, and the other results of
+that run change with it. Then check, slice and print as usual.
+
+A generator runs third-party code and fetches about 1 GB the first time, so the user adds each
+one once. `generate` on one that isn't added returns `generator_not_added`: tell the user what
+it is, then call `generators` with `action: "add"` and `confirm: true`, which shows them the request. Don't call
+it unasked, and don't retry a denial. A script that was edited needs adding again.
+
 ## Finding files
 
 `workspace` lists the user's workspace folder like a file explorer: folders, only3d projects,

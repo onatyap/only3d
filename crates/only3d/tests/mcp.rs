@@ -91,7 +91,9 @@ fn an_agent_can_model_check_slice_and_look() {
     // `printer_ams` actions (`dry`, `stop_drying`) rather than a tool of its own (~340 chars).
     // 61.5k: `update` (a newer only3d, and installing it) and `printer_lan_mode` (the steps that
     // let a Bambu printer take only3d's prints, per model), kept to ~1k between them.
-    assert!(size < 61_500, "tools/list grew to {size} chars (~{} tokens)", size / 4);
+    // 63.5k: generators, as two tools (`generators` to list, add and remove; `generate` to run)
+    // plus `vars` on import_file, ~1.7k.
+    assert!(size < 63_500, "tools/list grew to {size} chars (~{} tokens)", size / 4);
     let find = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap_or_else(|| panic!("tool {n}"));
     assert_eq!(find("describe")["annotations"]["readOnlyHint"], true);
     assert!(find("add_object")["inputSchema"]["$defs"].get("Node").is_some());

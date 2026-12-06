@@ -13,6 +13,9 @@
 - Agents never pick a live session by luck (`only3d/src/session.rs`): one open is used, several
   mean `session_choice_needed`, none means opening a window. Never fall back to a headless
   session quietly.
+- A generator script runs only after the user has added it (`generators` with action `add`, gated like
+  `print`). Never run one, or record an approval, on an agent's word alone, and never bundle
+  Python or packages: they are fetched on first use, pinned.
 - `print` must stay gated: a current slice made with Bambu templates, a passing G-code lint,
   an idle printer, and `confirm: true`. Tests must never start a print (`only3d-bambu` refuses
   under `cfg(test)`).
@@ -43,6 +46,8 @@
 - `only3d`: the binary.
 - `profiles/bambu`: embedded AGPL Bambu presets.
 - `examples/`: sample projects.
+- `generators/`: the built-in generators (manifest + script each) and the manifest format.
+  `only3d-model/src/generator.rs` runs them; `only3d-studio/src/generators.rs` has the tools.
 - `packaging/`: the app icon and per-OS packaging (macOS app and .dmg, Windows NSIS, Linux
   AppImage and desktop entry), used by the release workflow.
 
