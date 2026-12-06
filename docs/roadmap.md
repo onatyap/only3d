@@ -338,6 +338,8 @@ Not planned or sized yet. Each one needs a look before it becomes a backlog item
   make things to print, for example topographic map makers. Give people an easy way to work
   with them from only3d and print what they make. They should not add much to only3d's size:
   they act as "endpoints" you create things with, rather than being built in.
+  Plan agreed 2026-12-06, with a benchmark of maps, vases, lamps and keychains:
+  `docs/design/generators.md`. Busts from pictures are an open question there.
 
   Candidates to look at, from a first list (not checked or tried yet):
   - [map2stl](https://github.com/albertomors/map2stl): runs in the browser with no account or
