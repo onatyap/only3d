@@ -329,3 +329,12 @@ Until the items above are built. Both were used with the user at the printer.
   - scarf seams.
 - **Not doing:** our own camera AI, AI image-to-3D, full assemblies and joints, laser and farm
   tools, exotic slicing, social feeds.
+
+## Ideas to explore
+
+Not planned or sized yet. Each one needs a look before it becomes a backlog item.
+
+- **Endpoints to open-source generators** (2026-12-06): there are open-source programs that
+  make things to print, for example topographic map makers. Give people an easy way to work
+  with them from only3d and print what they make. They should not add much to only3d's size:
+  they act as "endpoints" you create things with, rather than being built in.
