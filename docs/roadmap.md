@@ -338,3 +338,17 @@ Not planned or sized yet. Each one needs a look before it becomes a backlog item
   make things to print, for example topographic map makers. Give people an easy way to work
   with them from only3d and print what they make. They should not add much to only3d's size:
   they act as "endpoints" you create things with, rather than being built in.
+
+  Candidates to look at, from a first list (not checked or tried yet):
+  - [map2stl](https://github.com/albertomors/map2stl): runs in the browser with no account or
+    API key. OpenStreetMap buildings, roads, water, terrain and sea floor; exports STL,
+    multi-colour 3MF or glTF/GLB, with split pieces for large prints.
+  - [Your Place (3d-city)](https://github.com/yourplace3d/3d-city): enter an address to get
+    terrain and buildings. Exports a watertight STL or a coloured 3MF, in one piece or in
+    printer-bed tiles; works in mobile browsers.
+  - [osm-to-3dprint](https://github.com/nimbus-flight/osm-to-3dprint): MIT-licensed.
+    OpenStreetMap buildings and extruded roadbeds to STL, with no 1 km area cap.
+  - [mapto3d](https://github.com/shantanugoel/mapto3d): one STL from OpenStreetMap data, made of
+    solid extruded layers (base, water, park, roads, text) that start at z 0.
+  - [map3d](https://github.com/cartesiancs/map3d): React Three Fiber and OpenStreetMap data;
+    city maps with buildings and roads, exported as GLB (to convert to STL or 3MF).
