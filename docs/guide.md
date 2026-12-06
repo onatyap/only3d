@@ -387,7 +387,8 @@ Setup:
   its customizer variables are set with `set_params {object}`). `export` also writes `.scad`.
 * `generate {tool: "vase", params: {height: 180}}` runs a generator (a vase, a lamp, or your own
   CadQuery or build123d script by `path`) and adds its results; `set_params {object}` runs it again.
-  The user adds each generator once (`generators {action: "add"}`). See `generators/README.md`.
+  The user adds each generator once (`generators {action: "add"}`). A GitHub link works too:
+  `generators {action: "repo", url}` fetches it at one commit and lists what runs. See `generators/README.md`.
 
 ## Status
 

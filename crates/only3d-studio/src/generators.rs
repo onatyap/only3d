@@ -24,11 +24,14 @@ pub enum Action {
     List,
     Add,
     Remove,
+    /// Fetch a GitHub repository and list what only3d can run in it.
+    Repo,
+    Guide,
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
 pub struct GeneratorsIn {
-    /// list (default; with `tool` or `path`: its parameters), add (lets it run) or remove.
+    /// list (default; with `tool` or `path`: its parameters), add (lets it run), remove, repo (fetch a GitHub `url`, list what runs) or guide (how to go from a link to a print).
     #[serde(default)]
     pub action: Action,
     /// A built-in generator's id, e.g. "vase".
@@ -37,6 +40,14 @@ pub struct GeneratorsIn {
     /// Or a script (.py).
     #[serde(default)]
     pub path: Option<String>,
+    /// repo: a GitHub link (repository, folder or file).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// repo: a wrapper script you wrote for it, saved as only3d_<name>.py.
+    #[serde(default)]
+    pub script: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
     /// add: false shows what it would fetch and run.
     #[serde(default)]
     pub confirm: bool,
@@ -73,12 +84,19 @@ fn locate(s: &Studio, tool: &Option<String>, path: &Option<String>) -> Result<Ge
                 return Err(ToolError::new("not_found", format!("{} does not exist", full.display()), "paths are relative to the project file (or absolute)"));
             }
             if !generator::is_script(&full) {
-                return Err(ToolError::new("bad_value", format!("{} is not a Python script", full.display()), "generators are CadQuery or build123d scripts (.py); other model files go through import_file"));
+                return Err(ToolError::new("bad_value", format!("{} is not a Python script", full.display()), "generators are CadQuery or build123d scripts (.py) or OpenSCAD files (.scad); other model files go through import_file"));
             }
             full
         }
     };
     Ok(Generator::resolve(&script)?)
+}
+
+/// The .scad file a call's `path` names, if it names one. OpenSCAD files run through the user's
+/// OpenSCAD, which can't start programs or reach the network, so they need no adding.
+fn scad_path(s: &Studio, path: &Option<String>) -> Option<PathBuf> {
+    let full = only3d_model::shape::resolve_path(&s.evaluator.base_dir, path.as_deref().filter(|p| !p.is_empty())?);
+    (only3d_model::scad::is_scad(&full) && full.is_file()).then_some(full)
 }
 
 /// "added", or what is missing.
@@ -121,6 +139,14 @@ fn t_generators(s: &mut Studio, i: GeneratorsIn) -> Result<ToolOutput, ToolError
         Action::List => {}
         Action::Add => return generator_add(s, i),
         Action::Remove => return generator_remove(s, i),
+        Action::Repo => return generator_repo(s, i),
+        Action::Guide => return Ok(ToolOutput::text(crate::repo::GUIDE)),
+    }
+    if let Some(scad) = scad_path(s, &i.path) {
+        let file = scad.display().to_string();
+        let vars = s.evaluator.scad_vars(&file)?;
+        let t = if vars.is_empty() { format!("{file}: an OpenSCAD file with no customizer variables. generate runs it; it needs no adding.") } else { format!("{file}: an OpenSCAD file; generate runs it and it needs no adding.\nParameters: {}", scad_vars_line(&vars, &BTreeMap::new())) };
+        return Ok(ToolOutput::text(t).with_data(json!({"script": scad, "kind": "openscad", "params": *vars})));
     }
     if i.tool.is_some() || i.path.is_some() {
         let g = locate(s, &i.tool, &i.path)?;
@@ -167,6 +193,13 @@ fn plan(s: &Studio, g: &Generator) -> String {
             t.push_str(&format!("  {by}\n"));
         }
     }
+    if let Some(o) = crate::repo::origin_of(&h.home, &g.script) {
+        t.push_str(&format!("  from github.com/{}/{} at commit {} (licence: {})\n", o.owner, o.repo, &o.commit[..12.min(o.commit.len())], if o.license.is_empty() { "none stated" } else { &o.license }));
+        if g.script.file_name().is_some_and(|n| n.to_string_lossy().starts_with("only3d_")) {
+            t.push_str("  This script is a wrapper an agent wrote around that repository's code; nobody else has reviewed it.\n");
+        }
+        t.push_str("  It can use the other files of that repository, which this approval does not list.\n");
+    }
     t.push_str(&format!("It runs on {}.", g.runs_on()));
     if h.installed(g) {
         t.push_str(" Those are here already, so nothing is downloaded.");
@@ -185,6 +218,9 @@ fn plan(s: &Studio, g: &Generator) -> String {
 }
 
 fn generator_add(s: &mut Studio, i: GeneratorsIn) -> Result<ToolOutput, ToolError> {
+    if let Some(scad) = scad_path(s, &i.path) {
+        return Ok(ToolOutput::text(format!("{} is an OpenSCAD file: it needs no adding. Run it with generate.", scad.display())));
+    }
     let g = locate(s, &i.tool, &i.path)?;
     let host = s.evaluator.generators.clone();
     if host.approved(&g) && host.installed(&g) {
@@ -224,6 +260,52 @@ fn generator_remove(s: &mut Studio, i: GeneratorsIn) -> Result<ToolOutput, ToolE
     Ok(ToolOutput::text(t))
 }
 
+/// `action: "repo"`: fetch the repository a link names (at one commit; nothing runs) and say
+/// what only3d can run in it. With `script`: save an agent's wrapper there first.
+fn generator_repo(s: &mut Studio, i: GeneratorsIn) -> Result<ToolOutput, ToolError> {
+    let Some(url) = i.url.as_deref().filter(|u| !u.trim().is_empty()) else {
+        return Err(ToolError::new("bad_value", "repo needs `url`: a GitHub link", "e.g. generators {\"action\": \"repo\", \"url\": \"https://github.com/owner/repo\"}"));
+    };
+    let home = s.evaluator.generators.home.clone();
+    let link = crate::repo::parse(url)?;
+    let got = crate::repo::fetch(&home, &link)?;
+    let o = &got.origin;
+    let licence = if o.license.is_empty() { "no licence stated".to_string() } else { format!("licence {}", o.license) };
+    let mut t = format!("{}/{} at commit {} ({licence}), kept in {}. Nothing was run.", o.owner, o.repo, &o.commit[..12], got.dir.display());
+    let mut data = json!({"repo": format!("{}/{}", o.owner, o.repo), "commit": o.commit, "license": o.license, "folder": got.dir});
+    if let Some(src) = &i.script {
+        let p = crate::repo::save_wrapper(&got.dir, i.name.as_deref().unwrap_or(""), src)?;
+        let g = Generator::resolve(&p)?;
+        t.push_str(&format!("\nSaved your wrapper as {} (it runs on {}).\nNext: generators {{\"action\": \"add\", \"path\": \"{}\", \"confirm\": true}}, which the user approves, then generate with the same path.", p.display(), g.runs_on(), p.display()));
+        data["wrapper"] = json!(p);
+        return Ok(ToolOutput::text(t).with_data(data));
+    }
+    let found = crate::repo::inspect(&got.dir, &got.path);
+    if found.candidates.is_empty() {
+        t.push_str(&format!("\nNothing in {} runs in only3d as it is.", if got.path.is_empty() { "it" } else { &got.path }));
+    } else {
+        t.push_str(&format!("\nonly3d can run {}:", if found.total > found.candidates.len() { format!("{} files (the first {})", found.total, found.candidates.len()) } else { format!("{} file{}", found.total, if found.total == 1 { "" } else { "s" }) }));
+        for c in &found.candidates {
+            let what = match c.kind {
+                "openscad" => "OpenSCAD".to_string(),
+                "manifest" => format!("generator '{}'", c.name),
+                _ => format!("{} script", c.library),
+            };
+            t.push_str(&format!("\n  {} · {what}, about {} parameter{} · path: {}", c.file, c.params, if c.params == 1 { "" } else { "s" }, c.path.display()));
+        }
+        t.push_str("\nNext, with the file's `path`: an OpenSCAD file runs straight away with generate (it needs OpenSCAD installed); a script or generator is added first with generators {\"action\": \"add\", \"path\": ..., \"confirm\": true}, which the user approves. generators {\"path\": ...} lists a file's real parameters.");
+    }
+    if !found.looks_like.is_empty() {
+        t.push_str(&format!("\nIt also looks like: {}.", found.looks_like.join("; ")));
+    }
+    if found.candidates.is_empty() {
+        t.push_str("\nNext: for a Python library that makes shapes, write a wrapper and send it as `script` with a `name`; otherwise the user uses the tool themselves and you import the file they export. generators {\"action\": \"guide\"} has the steps.");
+    }
+    data["candidates"] = json!(found.candidates);
+    data["looks_like"] = json!(found.looks_like);
+    Ok(ToolOutput::text(t).with_data(data))
+}
+
 /// Check values against a generator's parameters: names, types, ranges and choices.
 fn check_values(s: &Studio, file: &str, decl: &[ScadVar], vals: &BTreeMap<String, Value>) -> Result<(), ToolError> {
     for (k, v) in vals {
@@ -250,7 +332,31 @@ fn check_values(s: &Studio, file: &str, decl: &[ScadVar], vals: &BTreeMap<String
     Ok(())
 }
 
+/// `generate` with a .scad path: an import with its customizer variables set.
+fn generate_scad(s: &mut Studio, scad: PathBuf, i: GenerateIn) -> Result<ToolOutput, ToolError> {
+    let file = scad.display().to_string();
+    let decl = s.evaluator.scad_vars(&file)?;
+    check_values(s, &file, &decl, &i.params)?;
+    let vars: BTreeMap<String, Value> = i.params.into_iter().filter(|(k, v)| !v.is_null() && decl.iter().find(|d| &d.name == k).is_none_or(|d| d.initial != *v && !(d.initial.as_f64().is_some() && d.initial.as_f64() == v.as_f64()))).collect();
+    let mut out = crate::tools::t_import(s, ImportIn { path: file, id: i.id, object: None, position: i.position, plate: None, repair: false, vars })?;
+    if let Some(id) = out.data.get("id").and_then(Value::as_str) {
+        out.text.push_str(&format!("\nTo change it, call set_params with \"object\": \"{id}\" and the new values."));
+    }
+    if let Some(o) = crate::repo::origin_of(&s.evaluator.generators.home, &scad) {
+        if let Some(d) = out.data.as_object_mut() {
+            d.insert("from".into(), json!(o.url()));
+            d.insert("license".into(), json!(o.license));
+        }
+    }
+    Ok(out)
+}
+
 fn t_generate(s: &mut Studio, i: GenerateIn) -> Result<ToolOutput, ToolError> {
+    if i.tool.is_none() {
+        if let Some(scad) = scad_path(s, &i.path) {
+            return generate_scad(s, scad, i);
+        }
+    }
     let g = locate(s, &i.tool, &i.path)?;
     let host = s.evaluator.generators.clone();
     if !host.approved(&g) || !host.installed(&g) {
@@ -291,8 +397,8 @@ fn t_generate(s: &mut Studio, i: GenerateIn) -> Result<ToolOutput, ToolError> {
 }
 
 pub fn register(r: &mut Registry) {
-    r.add(def::<GeneratorsIn>("generators", "Generators", "Parametric generators: vase, lamp, or a CadQuery/build123d script by `path`. One runs third-party code, fetched on first use, so the user approves `add`.", false, true, t_generators));
-    r.add(def::<GenerateIn>("generate", "Generate", "Run an added generator: what it makes comes in as objects (one per part or colour). set_params with `object` runs it again.", true, true, t_generate));
+    r.add(def::<GeneratorsIn>("generators", "Generators", "Parametric generators: vase, lamp, a CadQuery/build123d script by `path`, or a GitHub repository (action repo, when the user gives a link). One runs third-party code, so the user approves `add`.", false, true, t_generators));
+    r.add(def::<GenerateIn>("generate", "Generate", "Run an added generator or a .scad file: what it makes comes in as objects (one per part or colour). set_params with `object` runs it again.", true, true, t_generate));
 }
 
 #[cfg(test)]
@@ -392,6 +498,79 @@ show_object(_box(base + shade, shade, _h), name="shade", options={"color": "#F0F
         let r = s.call("generators", json!({"action": "remove", "path": f}), Actor::User).unwrap();
         assert!(r.text.contains("Removed 'lamp.py'"), "{}", r.text);
         assert_eq!(s.evaluated().unwrap_err().code, "generator_not_added");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pasted link, against a stand-in for GitHub (a zip served from a folder): the repository
+    /// is fetched at its commit, what runs in it is listed, a script from it still needs the
+    /// user, and an agent's wrapper is saved there and marked as such.
+    #[test]
+    fn a_github_link_is_fetched_pinned_and_sorted() {
+        let Some((mut s, dir)) = studio("repo") else { return };
+        let commit = "89abcdef0123456789abcdef0123456789abcdef";
+        // a CadQuery script as far as its imports say; the machine's Python has no CadQuery, so
+        // it makes its boxes by hand
+        let lamp = format!("try:\n    import cadquery\nexcept ImportError:\n    pass\n{LAMP}");
+        crate::repo::tests::make_zip(&dir.join("gh/acme/widgets/zip/HEAD"), commit, &[("tag.scad", crate::repo::tests::SCAD), ("examples/lamp.py", &lamp), ("LICENSE", "MIT License\n"), ("pyproject.toml", "[project]\n")]);
+        // file:// stands in for codeload.github.com; no other test in this process fetches
+        std::env::set_var("ONLY3D_GITHUB_ZIP", format!("file:///{}", dir.join("gh").display().to_string().replace('\\', "/").trim_start_matches('/')));
+        let r = s.call("generators", json!({"action": "repo", "url": "https://github.com/acme/widgets"}), Actor::Agent);
+        std::env::remove_var("ONLY3D_GITHUB_ZIP");
+        let r = r.unwrap();
+        assert!(r.text.contains("acme/widgets at commit 89abcdef0123 (licence MIT)") && r.text.contains("Nothing was run") && r.text.contains("only3d can run 2 files"), "{}", r.text);
+        assert!(r.text.contains("tag.scad · OpenSCAD") && r.text.contains("Python package"), "{}", r.text);
+        let cands = r.data["candidates"].as_array().unwrap();
+        let script = cands.iter().find(|c| c["kind"] == "script").unwrap()["path"].as_str().unwrap().to_string();
+        assert!(script.contains("acme--widgets@89abcdef0123"), "{script}");
+        assert!(s.project.objects.is_empty());
+
+        // the script is third-party code: fetched, listed, and still not run until added
+        assert_eq!(s.call("generate", json!({"path": script}), Actor::Agent).unwrap_err().code, "generator_not_added");
+        let plan = s.call("generators", json!({"action": "add", "path": script}), Actor::Agent).unwrap();
+        assert!(plan.text.contains("from github.com/acme/widgets at commit 89abcdef0123 (licence: MIT)") && plan.text.contains("does not list"), "{}", plan.text);
+        s.call("generators", json!({"action": "add", "path": script, "confirm": true}), Actor::User).unwrap();
+        let r = s.call("generate", json!({"path": script, "params": {"base": 40}}), Actor::Agent).unwrap();
+        assert_eq!(r.data["ids"].as_array().unwrap().len(), 2, "{}", r.text);
+
+        // a wrapper an agent wrote lands in the repository and says so when the user is asked
+        std::env::set_var("ONLY3D_GITHUB_ZIP", format!("file:///{}", dir.join("gh").display().to_string().replace('\\', "/").trim_start_matches('/')));
+        let w = s.call("generators", json!({"action": "repo", "url": "https://github.com/acme/widgets", "name": "box", "script": LAMP}), Actor::Agent);
+        std::env::remove_var("ONLY3D_GITHUB_ZIP");
+        let w = w.unwrap();
+        let wrapper = w.data["wrapper"].as_str().unwrap().to_string();
+        assert!(wrapper.ends_with("only3d_box.py") && w.text.contains("which the user approves"), "{}", w.text);
+        // same contents as the script added above, so the hash is approved already; a changed one is not
+        std::fs::write(&wrapper, format!("{LAMP}\n# changed\n")).unwrap();
+        let plan = s.call("generators", json!({"action": "add", "path": wrapper}), Actor::Agent).unwrap();
+        assert!(plan.text.contains("a wrapper an agent wrote") && plan.text.contains("Nothing was added"), "{}", plan.text);
+
+        assert_eq!(s.call("generators", json!({"action": "repo", "url": "https://example.com/x/y"}), Actor::Agent).unwrap_err().code, "bad_value");
+        assert_eq!(s.call("generators", json!({"action": "repo"}), Actor::Agent).unwrap_err().code, "bad_value");
+        let g = s.call("generators", json!({"action": "guide"}), Actor::Agent).unwrap();
+        assert!(g.text.contains("\"action\": \"repo\"") && g.text.contains("wrapper"), "{}", g.text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An OpenSCAD file needs no adding: generate runs it with its variables.
+    #[test]
+    fn generate_runs_an_openscad_file_with_its_variables() {
+        if only3d_model::proc::command(only3d_model::scad::exe()).arg("--version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("o3d_gentools_{}_scad", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("tag.scad");
+        std::fs::write(&f, crate::repo::tests::SCAD).unwrap();
+        let mut s = Studio::new();
+        s.evaluator.generators = only3d_model::generator::Host { home: dir.join("home"), python: None };
+        let l = s.call("generators", json!({"path": f}), Actor::Agent).unwrap();
+        assert!(l.text.contains("needs no adding") && l.text.contains("width=40"), "{}", l.text);
+        assert_eq!(s.call("generate", json!({"path": f, "params": {"width": 500}}), Actor::Agent).unwrap_err().code, "bad_value");
+        let r = s.call("generate", json!({"path": f, "params": {"width": 60}}), Actor::Agent).unwrap();
+        let id = r.data["id"].as_str().unwrap().to_string();
+        let size = s.evaluated().unwrap().iter().find(|o| o.id == id).unwrap().report.size;
+        assert!((size.x - 60.0).abs() < 1e-3, "{size:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

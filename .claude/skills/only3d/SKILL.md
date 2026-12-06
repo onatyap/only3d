@@ -166,6 +166,13 @@ one once. `generate` on one that isn't added returns `generator_not_added`: tell
 it is, then call `generators` with `action: "add"` and `confirm: true`, which shows them the request. Don't call
 it unasked, and don't retry a denial. A script that was edited needs adding again.
 
+When the user pastes a GitHub link to something to make, call `generators {"action": "repo",
+"url": "<link>"}`. It downloads the repository at one commit (nothing runs) and lists what
+only3d can run, with each file's `path`: an OpenSCAD file goes straight to `generate {"path":
+...}`, a CadQuery or build123d script is added first. When it lists nothing, `generators
+{"action": "guide"}` says what to do: write a short wrapper for a Python library, or tell the
+user only3d can't run it and import the file they export.
+
 ## Finding files
 
 `workspace` lists the user's workspace folder like a file explorer: folders, only3d projects,

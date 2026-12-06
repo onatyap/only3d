@@ -23,7 +23,8 @@ Start with `describe`. Model with `add_object` (its description has the shape gr
 Before saying a part is done, `check` it and `render` it and look at the picture. Errors carry a code and a hint: follow the hint. \
 Your calls go to the only3d window the user has open (its id, like k7m2, is on its agent link chip); with none open, the first call opens one; on `session_choice_needed`, ask the user which and call `session`. \
 Printer actions that start, stop or destroy something wait for the user's approval; on `denied_by_user`, don't retry: ask what they want. \
-A Bambu printer that refuses only3d's commands (`printer_auth_required`) is in cloud mode or has Developer Mode off: `printer_lan_mode` has the steps for its model; `export` with `open: true` hands the plate to Bambu Studio instead.";
+A Bambu printer that refuses only3d's commands (`printer_auth_required`) is in cloud mode or has Developer Mode off: `printer_lan_mode` has the steps for its model; `export` with `open: true` hands the plate to Bambu Studio instead. \
+When the user gives a GitHub link to something to make or print, call `generators` with action `repo` and its `url`, and follow what it returns (action `guide` has every step).";
 
 /// Live state an agent (or its user, e.g. via @-mentions in Claude Code) can attach as context:
 /// (uri, name, mime type, tool that produces it, description).
@@ -36,6 +37,9 @@ const RESOURCES: &[(&str, &str, &str, &str, &str)] = &[
     ("only3d://events", "Recent events", "application/json", "wait_for_event", "The latest 50 session events: edits, selection, slices, approvals, printer state, alerts, progress, AMS drying and slots."),
 ];
 
+/// The link-to-print guide (`only3d_studio::repo::GUIDE`), with the link filled in.
+const PROMPT_ADD_FROM_LINK: &str = concat!("The user wants to use this in only3d: {url}. What to make: {what}.\n", include_str!("../../only3d-studio/src/repo_guide.txt"));
+
 /// Ready-made workflows for the main journeys (Claude Code shows them as slash commands,
 /// `/mcp__only3d__<name>`). `{arg}` placeholders are filled from the prompt arguments.
 struct Prompt {
@@ -47,6 +51,13 @@ struct Prompt {
 }
 
 const PROMPTS: &[Prompt] = &[
+    Prompt {
+        name: "add_from_link",
+        title: "Make a GitHub repository printable",
+        description: "Turn a GitHub link (OpenSCAD, CadQuery, build123d or another generator) into objects with parameters in only3d.",
+        args: &[("url", "The GitHub link", true), ("what", "What to make with it (optional)", false)],
+        text: PROMPT_ADD_FROM_LINK,
+    },
     Prompt {
         name: "design_part",
         title: "Design a part",

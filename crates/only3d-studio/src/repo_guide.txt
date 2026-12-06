@@ -1,0 +1,14 @@
+Making a GitHub repository usable in only3d, when the user pastes a link:
+1. Call generators {"action": "repo", "url": "<the link>"}. only3d downloads the repository at one commit (nothing runs) and lists what it can run as it is, with the licence.
+2. If it lists files, pick the one that fits what the user asked for (ask when it isn't clear), then:
+   - OpenSCAD (.scad): generate {"path": "<file>", "params": {...}}. It renders through the user's OpenSCAD and needs no approval.
+   - CadQuery or build123d script, or a generator manifest: generators {"action": "add", "path": "<file>", "confirm": true}, which the user approves once, then generate.
+3. If it lists nothing and the repository is a Python library that makes shapes or meshes, write a wrapper script (keep it short):
+   - parameters as top-level assignments, a caption comment above each and its range after it: `width = 40.0  # [10:200]`;
+   - import the repository's own modules (the wrapper is saved at the repository's root) and build the shape in mm, Z up, resting on Z=0;
+   - end with show_object(shape, name="..."), once per part; a mesh with .vertices and .faces works too;
+   - name the packages it needs, pinned, in a `# /// script` / `# dependencies = ["pkg==1.2.3"]` / `# ///` comment block at the top.
+   Send it with generators {"action": "repo", "url": "<the link>", "name": "<short name>", "script": "<the source>"}, then add it and generate as in 2. Tell the user you wrote it; they see it when they approve.
+4. If it is a web app, a desktop app, or needs a GPU or an API key, only3d can't run it yet. Say so, give the user the link to use it themselves, and bring in what they export with import_file {"path": "<the file they name>"}.
+5. Afterwards: `check`, `render` and look at the picture. Change values with set_params {"object": "<id>", "params": {...}}. Mention the licence when the user means to share or sell prints. Don't print unless asked.
+Never add a generator the user didn't ask for, and on denied_by_user don't retry.

@@ -27,6 +27,7 @@ pub mod fit;
 pub mod generators;
 pub mod printer;
 pub mod render;
+pub mod repo;
 pub mod specs;
 pub mod spool_names;
 pub mod spools;

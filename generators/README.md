@@ -22,9 +22,36 @@ adds it.
 | `generators {action: "add", tool \| path, confirm}` | Without `confirm`: what would be fetched and run. With it: the user approves, then the fetch. |
 | `generate {tool \| path, params, id, position}` | Runs it and adds what it makes: one object per result, with the script's names and colours. |
 | `set_params {object, params}` | Runs it again with new values. Results of the same run change together. |
+| `generators {action: "repo", url}` | Fetches a GitHub repository at one commit and lists what only3d can run in it. |
 | `generators {action: "remove", tool \| path, purge}` | Takes the approval back. `purge` also deletes what was fetched. |
 
 `import_file` and the `import` shape take an added script's path too, with `vars`.
+
+## From a GitHub link
+
+When the user pastes a GitHub link to an agent, the agent calls
+`generators {action: "repo", url}`. only3d downloads the repository at one commit (its zip, from
+GitHub; nothing runs), keeps it in `~/.only3d/generators/repos/<owner>--<repo>@<commit>`, and
+lists what it can run as it is, with the licence it found:
+
+- **OpenSCAD files** that draw something: `generate {path}` runs one through the user's
+  OpenSCAD, with its customizer variables as parameters. They need no adding, since OpenSCAD
+  can't start programs or reach the network.
+- **CadQuery and build123d scripts**, and folders with a manifest: added like any script (the
+  user approves; the request names the repository, the commit and the licence), then `generate`.
+- **Anything else:** it says what the repository looks like (a Python package, a web app, a
+  program to build, a GPU model). For a Python library the agent can write a short wrapper and
+  send it as `script` with a `name`; it is saved at the repository's root as
+  `only3d_<name>.py`, and the approval says an agent wrote it. For the rest, the user uses the
+  tool themselves and brings the file in with Import or `import_file`.
+
+The folder is named by the commit, so an object made from it keeps running the same code when
+the repository moves on. The steps are the same for every agent: they are in the MCP server's
+instructions, in the prompt `add_from_link`, and in `generators {action: "guide"}`.
+
+Not yet: repository code runs unsandboxed once added (the approval covers the script, not the
+other files it imports), private repositories can't be fetched, and only github.com links are
+read.
 
 ## A script with no manifest
 
