@@ -327,5 +327,32 @@ Until the items above are built. Both were used with the user at the printer.
   - adaptive layer heights;
   - orientation chosen for function (where holes point, which way loads run);
   - scarf seams.
-- **Not doing:** our own camera AI, AI image-to-3D, full assemblies and joints, laser and farm
-  tools, exotic slicing, social feeds.
+- **Not doing:** our own camera AI, our own AI image-to-3D (building or hosting a model; a
+  user's own model can be connected as an extension, see Ideas to explore), full assemblies and
+  joints, laser and farm tools, exotic slicing, social feeds.
+
+## Ideas to explore
+
+Not planned or sized yet. Each one needs a look before it becomes a backlog item.
+
+- **Endpoints to open-source generators** (2026-12-06): there are open-source programs that
+  make things to print, for example topographic map makers. Give people an easy way to work
+  with them from only3d and print what they make. They should not add much to only3d's size:
+  they act as "endpoints" you create things with, rather than being built in.
+  Plan agreed 2026-12-06, with a benchmark of maps, vases, lamps and keychains:
+  `docs/design/generators.md`. Busts from pictures come in the same way, as an extension to
+  the user's own API account or model server; only3d builds and hosts no model.
+
+  Candidates to look at, from a first list (not checked or tried yet):
+  - [map2stl](https://github.com/albertomors/map2stl): runs in the browser with no account or
+    API key. OpenStreetMap buildings, roads, water, terrain and sea floor; exports STL,
+    multi-colour 3MF or glTF/GLB, with split pieces for large prints.
+  - [Your Place (3d-city)](https://github.com/yourplace3d/3d-city): enter an address to get
+    terrain and buildings. Exports a watertight STL or a coloured 3MF, in one piece or in
+    printer-bed tiles; works in mobile browsers.
+  - [osm-to-3dprint](https://github.com/nimbus-flight/osm-to-3dprint): MIT-licensed.
+    OpenStreetMap buildings and extruded roadbeds to STL, with no 1 km area cap.
+  - [mapto3d](https://github.com/shantanugoel/mapto3d): one STL from OpenStreetMap data, made of
+    solid extruded layers (base, water, park, roads, text) that start at z 0.
+  - [map3d](https://github.com/cartesiancs/map3d): React Three Fiber and OpenStreetMap data;
+    city maps with buildings and roads, exported as GLB (to convert to STL or 3MF).
