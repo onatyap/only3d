@@ -19,7 +19,8 @@ its variables, so the parameters show as sliders in the Parameters panel and can
 way `.scad` variables do today. A `generate`-style tool makes it one call for the GUI, the CLI
 and MCP alike.
 
-"How to run it" is one of these kinds, in the order to build them:
+"How to run it" is one of these kinds, in the order to build them (a fourth, a model behind
+the user's own API key or model server, is described under Busts):
 
 1. **A script or command.** only3d runs it as an external program, as it runs OpenSCAD.
    OpenSCAD customizer files work today; CadQuery and build123d scripts are next. This is the
@@ -154,10 +155,10 @@ addresses heat from the bulb, so only3d says "LED only" itself.
 Covered, once a generator can take a picture and return a body per colour. Blocked on our side
 for printing: a filament change mid-print hung the H2D (F-20).
 
-### Busts (from pictures): open question
+### Busts (from pictures): through an extension
 
-Not decided. The roadmap lists "AI image-to-3D" under "Not doing"; connecting to someone else's
-model is not building our own, but covering busts would reverse that line.
+Decided 2026-12-06: only3d does not build or host an image-to-3D model. Busts come in through
+an extension that connects to the user's own API account or their own local model server.
 
 | Model | Licence | Needs | Output | Print notes |
 |---|---|---|---|---|
@@ -166,10 +167,10 @@ model is not building our own, but covering busts would reverse that line.
 | TripoSR | MIT | About 6 GB; slow CPU fallback | OBJ, GLB | Fast; weakest on organic shapes |
 | Stable Fast 3D | Stability community licence (free under $1M revenue) | About 6 GB | Textured mesh | Low polygon count |
 
-What it would take:
+What the extension needs:
 - A fourth kind of "how to run it": a model reached with the user's own API key (about $0.07 to
-  $0.50 per generation), or a local model server, which is realistic only with a recent NVIDIA
-  card.
+  $0.50 per generation, paid by the user to the provider), or a model server the user runs,
+  which is realistic only with a recent NVIDIA card. only3d ships no model and no key.
 - Consent before each upload: a photo of a person leaves the machine.
 - Repair, a real size and a flat base before the printability check; hollowing an arbitrary mesh
   isn't built.
