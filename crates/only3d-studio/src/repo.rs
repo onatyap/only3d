@@ -330,7 +330,7 @@ fn scad_candidate(text: &str) -> Option<usize> {
         if depth == 0 && !t.is_empty() {
             if t.starts_with("module ") || t.starts_with("function ") {
                 defining = true;
-            } else if t.starts_with("include") || t.starts_with("use") || t.starts_with("/*") || t.starts_with('*') {
+            } else if t.starts_with("include") || t.starts_with("use") || t.starts_with("/*") || t.starts_with('*') || t.starts_with("assert") || t.starts_with("echo") {
             } else if assigned_literal(line, false) {
                 params += 1;
             } else if !defining && t.contains('(') && !t.contains('=') {
@@ -348,6 +348,36 @@ fn scad_candidate(text: &str) -> Option<usize> {
     draws.then_some(params)
 }
 
+/// A path without `.` and `..` parts, for comparing.
+fn tidy(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The files a .scad file pulls in with `include <...>` or `use <...>`.
+fn scad_includes(text: &str, file: &Path, repo: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let t = raw.split("//").next().unwrap_or("").trim_start();
+        if !(t.starts_with("include") || t.starts_with("use")) {
+            continue;
+        }
+        let Some(name) = t.split_once('<').and_then(|(_, r)| r.split_once('>')).map(|(n, _)| n.trim()) else { continue };
+        let beside = tidy(&file.parent().unwrap_or(repo).join(name));
+        out.push(if beside.is_file() { beside } else { tidy(&repo.join(name)) });
+    }
+    out
+}
+
 fn imports(text: &str, module: &str) -> bool {
     text.lines().map(str::trim_start).any(|l| [format!("import {module}"), format!("from {module}")].iter().any(|p| l.strip_prefix(p.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '.', ',']))))
 }
@@ -363,6 +393,17 @@ pub fn inspect(repo: &Path, path: &str) -> Found {
     }
     let rel = |p: &Path| p.strip_prefix(repo).unwrap_or(p).to_string_lossy().replace('\\', "/");
     let mut found = Found::default();
+    // a .scad file that another one includes is a library part, whatever it draws; the whole
+    // repository counts, also when the link named one folder of it
+    let mut all = Vec::new();
+    walk(repo, 0, &mut all);
+    let mut included: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for f in all.iter().filter(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("scad"))) {
+        if let Some(t) = read_text(f) {
+            included.extend(scad_includes(&t, f, repo).into_iter().filter(|i| i != &tidy(f)));
+        }
+    }
+    let one_file = start.is_file();
     let mut manifest_scripts: Vec<PathBuf> = Vec::new();
     for f in &files {
         if f.file_name().is_some_and(|n| n == only3d_model::generator::MANIFEST_FILE) {
@@ -378,6 +419,9 @@ pub fn inspect(repo: &Path, path: &str) -> Found {
     for f in &files {
         let ext = f.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         if ext == "scad" {
+            if !one_file && included.contains(&tidy(f)) {
+                continue;
+            }
             if let Some(params) = read_text(f).and_then(|t| scad_candidate(&t)) {
                 found.candidates.push(Candidate { path: f.clone(), file: rel(f), kind: "openscad", library: "", params, name: String::new() });
             }
@@ -396,22 +440,25 @@ pub fn inspect(repo: &Path, path: &str) -> Found {
             if !shows || name.starts_with("test_") || name == "setup.py" || name == "conftest.py" {
                 continue;
             }
-            let params = text.lines().filter(|l| assigned_literal(l, true)).count();
+            let params = only3d_model::generator::params_from_text(&text).len();
             found.candidates.push(Candidate { path: f.clone(), file: rel(f), kind: "script", library, params, name: String::new() });
         }
     }
-    // manifests first, then what has the most to set, shallow before deep
-    found.candidates.sort_by(|a, b| (b.kind == "manifest").cmp(&(a.kind == "manifest")).then(b.params.cmp(&a.params)).then(a.file.matches('/').count().cmp(&b.file.matches('/').count())).then(a.file.cmp(&b.file)));
+    // manifests first, then shallow before deep (what a repository means you to open sits at
+    // its top), then what has the most to set
+    found.candidates.sort_by(|a, b| (b.kind == "manifest").cmp(&(a.kind == "manifest")).then(a.file.matches('/').count().cmp(&b.file.matches('/').count())).then(b.params.cmp(&a.params)).then(a.file.cmp(&b.file)));
     found.total = found.candidates.len();
     found.candidates.truncate(SHOWN);
 
     let has = |name: &str| repo.join(name).is_file();
     let count = |ext: &str| files.iter().filter(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))).count();
     let mut looks = Vec::new();
-    if has("pyproject.toml") || has("setup.py") || has("setup.cfg") {
+    // a pyproject alone can be there for the tests or the docs
+    let package = all.iter().any(|f| f.file_name().is_some_and(|n| n == "__init__.py") && !rel(f).split('/').any(|d| matches!(d, "tests" | "test" | "docs" | "examples")));
+    if (has("pyproject.toml") || has("setup.py") || has("setup.cfg")) && package {
         looks.push("a Python package (it can be imported by a wrapper script)".to_string());
     } else if count("py") > 0 {
-        looks.push(format!("{} Python files", count("py")));
+        looks.push(format!("{} Python file{}", count("py"), if count("py") == 1 { "" } else { "s" }));
     }
     if has("package.json") || has("index.html") {
         looks.push("a web app or JavaScript project (only3d can't run it)".to_string());
@@ -492,6 +539,9 @@ pub(crate) mod tests {
             ("tag.scad", SCAD),
             ("lib/utils.scad", "module helper(x) {\n  cube(x);\n}\nfunction twice(x) = x * 2;\n"),
             ("examples/plate.py", SCRIPT),
+            ("pkg/__init__.py", ""),
+            ("lib/draws.scad", "width = 3;\ncube(width);\n"),
+            ("deep/tag2.scad", "include <../lib/draws.scad>\na = 1;\nb = 2;\nc = 3;\ncube(a);\n"),
             ("pkg/core.py", "import cadquery as cq\ndef make(x):\n    return cq.Workplane().box(x, x, x)\n"),
             ("tests/test_plate.py", "import cadquery as cq\nshow_object(1)\n"),
             ("node_modules/x/y.scad", SCAD),
@@ -505,8 +555,10 @@ pub(crate) mod tests {
         }
         let f = inspect(&d, "");
         let got: Vec<(&str, &str, usize)> = f.candidates.iter().map(|c| (c.file.as_str(), c.kind, c.params)).collect();
-        assert_eq!(got, [("tag.scad", "openscad", 2), ("examples/plate.py", "script", 1)]);
-        assert_eq!(f.candidates[1].library, "cadquery");
+        assert_eq!(got, [("tag.scad", "openscad", 2), ("deep/tag2.scad", "openscad", 3), ("examples/plate.py", "script", 1)]);
+        assert_eq!(f.candidates[2].library, "cadquery");
+        // a link to the included file itself still offers it
+        assert_eq!(inspect(&d, "lib/draws.scad").candidates.len(), 1);
         assert!(f.looks_like.iter().any(|l| l.contains("Python package")) && f.looks_like.iter().any(|l| l.contains("1 ready-made model file (STL")) && f.looks_like.iter().any(|l| l.contains("OpenSCAD library")), "{:?}", f.looks_like);
         assert_eq!(license_of(&d), "MIT");
         // a link to one file looks at that file only

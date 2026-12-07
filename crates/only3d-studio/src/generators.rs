@@ -293,6 +293,12 @@ fn generator_repo(s: &mut Studio, i: GeneratorsIn) -> Result<ToolOutput, ToolErr
             };
             t.push_str(&format!("\n  {} · {what}, about {} parameter{} · path: {}", c.file, c.params, if c.params == 1 { "" } else { "s" }, c.path.display()));
         }
+        if found.total > found.candidates.len() {
+            t.push_str(&format!("\n  ... and {} more. A link to one folder or file of the repository lists just that.", found.total - found.candidates.len()));
+        }
+        if found.candidates.iter().any(|c| c.kind == "script") {
+            t.push_str("\nA script runs on only3d's pinned release of its library (named when you add it), not on this repository's own code, so one written for a newer or older version can fail.");
+        }
         t.push_str("\nNext, with the file's `path`: an OpenSCAD file runs straight away with generate (it needs OpenSCAD installed); a script or generator is added first with generators {\"action\": \"add\", \"path\": ..., \"confirm\": true}, which the user approves. generators {\"path\": ...} lists a file's real parameters.");
     }
     if !found.looks_like.is_empty() {
@@ -302,6 +308,7 @@ fn generator_repo(s: &mut Studio, i: GeneratorsIn) -> Result<ToolOutput, ToolErr
         t.push_str("\nNext: for a Python library that makes shapes, write a wrapper and send it as `script` with a `name`; otherwise the user uses the tool themselves and you import the file they export. generators {\"action\": \"guide\"} has the steps.");
     }
     data["candidates"] = json!(found.candidates);
+    data["total"] = json!(found.total);
     data["looks_like"] = json!(found.looks_like);
     Ok(ToolOutput::text(t).with_data(data))
 }
@@ -518,7 +525,7 @@ show_object(_box(base + shade, shade, _h), name="shade", options={"color": "#F0F
         std::env::remove_var("ONLY3D_GITHUB_ZIP");
         let r = r.unwrap();
         assert!(r.text.contains("acme/widgets at commit 89abcdef0123 (licence MIT)") && r.text.contains("Nothing was run") && r.text.contains("only3d can run 2 files"), "{}", r.text);
-        assert!(r.text.contains("tag.scad · OpenSCAD") && r.text.contains("Python package"), "{}", r.text);
+        assert!(r.text.contains("tag.scad · OpenSCAD") && r.text.contains("pinned release") && !r.text.contains("Python package"), "{}", r.text);
         let cands = r.data["candidates"].as_array().unwrap();
         let script = cands.iter().find(|c| c["kind"] == "script").unwrap()["path"].as_str().unwrap().to_string();
         assert!(script.contains("acme--widgets@89abcdef0123"), "{script}");

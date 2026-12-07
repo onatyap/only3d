@@ -667,7 +667,10 @@ impl Host {
             return Ok(m.params.iter().map(Param::var).collect());
         }
         if self.python.is_none() && !self.uv_path().is_file() {
-            return Err(self.not_added(g, "has no manifest, and reading its parameters needs Python, which isn't fetched yet"));
+            // no Python here yet: read the plain assignments from the text, which is what the
+            // user sees before they add it
+            let source = std::fs::read_to_string(&g.script).map_err(|e| ModelError::Import { path: g.script.display().to_string(), message: e.to_string() })?;
+            return Ok(params_from_text(&source).iter().map(Param::var).collect());
         }
         let mut c = self.python_command(g, false)?;
         c.arg("describe").arg(&g.script);
@@ -757,6 +760,93 @@ impl Host {
         }
         Ok(dir.join(m.script()))
     }
+}
+
+/// A Python literal: a number, True/False or quoted text.
+fn py_literal(v: &str) -> Option<(ParamKind, Value)> {
+    if v == "True" || v == "False" {
+        return Some((ParamKind::Boolean, Value::Bool(v == "True")));
+    }
+    if let Ok(i) = v.replace('_', "").parse::<i64>() {
+        return Some((ParamKind::Integer, i.into()));
+    }
+    if let Ok(f) = v.replace('_', "").parse::<f64>() {
+        return Some((ParamKind::Number, serde_json::json!(f)));
+    }
+    let q = v.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let inner = v.strip_prefix(q)?.strip_suffix(q)?;
+    (!inner.contains(q) && !inner.contains('\\')).then(|| (ParamKind::String, Value::String(inner.to_string())))
+}
+
+/// The parameters of a script read from its text alone, for when there is no Python yet: its
+/// top-level `name = literal` lines, with the caption above and the `# [min:max]`, `# [min:step:max]`
+/// or `# [a, b]` after. The runner's own reading (with Python's parser) replaces this once the
+/// generator is added; the two agree on scripts written one assignment per line.
+pub fn params_from_text(source: &str) -> Vec<Param> {
+    let mut out: Vec<Param> = Vec::new();
+    let mut group = String::new();
+    let mut above: Option<String> = None;
+    let mut in_doc: Option<&str> = None;
+    for line in source.lines() {
+        let t = line.trim();
+        if let Some(q) = in_doc {
+            if t.contains(q) {
+                in_doc = None;
+            }
+            continue;
+        }
+        if let Some(q) = ["\"\"\"", "'''"].into_iter().find(|q| t.starts_with(q) || t.contains(&format!("= {q}"))) {
+            if t.matches(q).count() % 2 == 1 {
+                in_doc = Some(q);
+            }
+            above = None;
+            continue;
+        }
+        if let Some(c) = t.strip_prefix('#') {
+            let c = c.trim();
+            if c.starts_with('[') && c.ends_with(']') && !c.contains(':') && !c.contains(',') {
+                group = c[1..c.len() - 1].trim().to_string();
+                above = None;
+            } else {
+                above = (!c.is_empty() && !c.starts_with("///")).then(|| c.to_string());
+            }
+            continue;
+        }
+        let caption = above.take();
+        if line.starts_with([' ', '\t']) {
+            continue;
+        }
+        let Some((name, rest)) = line.split_once('=') else { continue };
+        let name = name.split(':').next().unwrap_or("").trim();
+        if name.is_empty() || name.starts_with('_') || rest.starts_with('=') || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || name.starts_with(|c: char| c.is_ascii_digit()) || out.iter().any(|p| p.name == name) {
+            continue;
+        }
+        let (value, comment) = match rest.split_once(" #").or_else(|| rest.split_once("\t#")) {
+            Some((v, c)) => (v.trim(), c.trim()),
+            None => (rest.trim(), ""),
+        };
+        let Some((kind, default)) = py_literal(value) else { continue };
+        let mut p = Param { name: name.to_string(), caption: caption.unwrap_or_default(), group: group.clone(), kind, default, min: None, max: None, step: None, options: Vec::new() };
+        if let Some((inner, after)) = comment.strip_prefix('[').and_then(|c| c.split_once(']')) {
+            let nums: Vec<Option<f64>> = inner.split(':').map(|x| x.trim().parse().ok()).collect();
+            if (nums.len() == 2 || nums.len() == 3) && nums.iter().all(Option::is_some) {
+                p.min = nums[0];
+                p.max = nums[nums.len() - 1];
+                if nums.len() == 3 {
+                    p.step = nums[1];
+                }
+            } else {
+                p.options = inner.split(',').map(|o| o.trim().trim_matches(['"', '\''])).filter(|o| !o.is_empty()).filter_map(|o| if kind == ParamKind::String { Some(Value::String(o.to_string())) } else { o.parse::<f64>().ok().map(|n| serde_json::json!(n)) }).collect();
+            }
+            if p.caption.is_empty() {
+                p.caption = after.trim().to_string();
+            }
+        } else if p.caption.is_empty() {
+            p.caption = comment.to_string();
+        }
+        out.push(p);
+    }
+    out
 }
 
 fn parse_colour(c: &str) -> Option<[u8; 3]> {
@@ -933,6 +1023,26 @@ show_object(_box(width + 10, width / 2, _h), name="cap")
         let edited = Generator::resolve(&f).unwrap();
         assert_eq!(host.run(&edited, &BTreeMap::new()).unwrap_err().code(), "generator_not_added");
         assert!(host.revoke(&edited).unwrap() && !host.approved(&g), "removing by path takes the old approval too");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_script_shows_its_parameters_before_there_is_a_python() {
+        let d = temp("text");
+        let f = d.join("box.py");
+        std::fs::write(&f, format!("\"\"\"A box.\nnot = 1\n\"\"\"\nimport os\n{BOX_SCRIPT}\nsides: int = 6  # [3:1:12] Flat sides\nx == 3\ncount = len('abc')\n")).unwrap();
+        let g = Generator::resolve(&f).unwrap();
+        let host = Host { home: d.join("home"), python: None };
+        let vars = host.describe(&g).unwrap();
+        assert_eq!(vars.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["width", "tall", "colour", "sides"]);
+        assert_eq!((vars[0].caption.as_str(), vars[0].min, vars[0].max, vars[0].kind.as_str()), ("Width in mm", Some(5.0), Some(100.0), "number"));
+        assert_eq!((vars[1].kind.as_str(), vars[1].group.as_str(), vars[2].options.len()), ("boolean", "Look", 2));
+        assert_eq!((vars[3].step, vars[3].caption.as_str(), vars[3].initial.clone()), (Some(1.0), "Flat sides", serde_json::json!(6)));
+        // and it is what Python's own parser reads, where there is one
+        if let Some(py) = python() {
+            let real = Host { home: d.join("home2"), python: Some(py) }.describe(&g).unwrap();
+            assert_eq!(real.iter().map(|v| (v.name.clone(), v.initial.clone(), v.min, v.max)).collect::<Vec<_>>(), vars.iter().map(|v| (v.name.clone(), v.initial.clone(), v.min, v.max)).collect::<Vec<_>>());
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
