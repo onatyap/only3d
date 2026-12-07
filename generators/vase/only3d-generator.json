@@ -1,0 +1,32 @@
+{
+  "only3d_generator": 1,
+  "id": "vase",
+  "name": "Vase",
+  "version": "1.0.0",
+  "description": "A vase with a smooth profile through foot, belly, neck and lip. Round, or with flat sides and a twist. Wall 0 gives a solid body for vase mode.",
+  "author": "only3d",
+  "license": "AGPL-3.0-or-later",
+  "homepage": "https://github.com/onatyap/only3d/tree/main/generators/vase",
+  "run": {
+    "kind": "python",
+    "script": "vase.py",
+    "python": "3.12",
+    "requires": ["build123d==0.14.0"],
+    "exclude_newer": "2026-12-05T00:00:00Z"
+  },
+  "params": [
+    {"name": "height", "caption": "Height (mm)", "group": "Size", "type": "number", "default": 140, "min": 40, "max": 300},
+    {"name": "foot_diameter", "caption": "Diameter at the foot (mm)", "group": "Size", "type": "number", "default": 55, "min": 20, "max": 200},
+    {"name": "belly_diameter", "caption": "Diameter at the widest point (mm)", "group": "Size", "type": "number", "default": 95, "min": 20, "max": 250},
+    {"name": "belly_position", "caption": "How far up the widest point sits (0 = foot, 1 = lip)", "group": "Size", "type": "number", "default": 0.38, "min": 0.15, "max": 0.7, "step": 0.01},
+    {"name": "neck_diameter", "caption": "Diameter at the narrowest point of the neck (mm)", "group": "Size", "type": "number", "default": 48, "min": 15, "max": 200},
+    {"name": "lip_diameter", "caption": "Diameter at the lip (mm)", "group": "Size", "type": "number", "default": 62, "min": 15, "max": 250},
+    {"name": "wall", "caption": "Wall thickness (mm); 0 makes a solid body to print in vase mode", "group": "Walls", "type": "number", "default": 2, "min": 0, "max": 6, "step": 0.1},
+    {"name": "floor", "caption": "Thickness of the bottom (mm)", "group": "Walls", "type": "number", "default": 2.4, "min": 0.6, "max": 8, "step": 0.2},
+    {"name": "sides", "caption": "Flat sides; 0 makes it round", "group": "Style", "type": "integer", "default": 0, "min": 0, "max": 16},
+    {"name": "twist", "caption": "Twist from foot to lip (degrees), for a vase with flat sides", "group": "Style", "type": "number", "default": 0, "min": -180, "max": 180, "step": 1}
+  ],
+  "outputs": [
+    {"name": "vase", "description": "The vase, standing on the plate. Prints without supports."}
+  ]
+}

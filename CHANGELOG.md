@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- **Generators:** `generate` runs a parametric generator and adds what it makes as objects whose
+  values can be changed and run again (`set_params` with `object`, or the Parameters panel). Two
+  are built in, a vase and a two-part table lamp, and any CadQuery or build123d script works as
+  it is: its top-level assignments are the parameters and what it shows is the result, with
+  names and colours kept. Nothing ships with only3d: a pinned uv, Python and the pinned packages
+  are fetched into `~/.only3d/generators` the first time. A generator is third-party code, so the
+  user adds each one once (`generators` with `action: "add"`; an agent's request is shown for
+  approval with the script and what it fetches), and a changed script needs adding again.
+  `generators` also lists them and takes one out. The manifest format is in `generators/README.md`.
+- **A GitHub link as a generator:** paste a link to any agent that talks to only3d and it calls
+  `generators` with `action: "repo"`. only3d downloads the repository at one commit (nothing
+  runs), keeps it under `~/.only3d/generators/repos`, and lists what it can run: OpenSCAD files
+  (run straight away through OpenSCAD, with their customizer variables), CadQuery and build123d
+  scripts and generator manifests (added with the user's approval, which names the repository,
+  commit and licence). For another Python library the agent can send a short wrapper script; for
+  a web app or a model that needs a GPU it says so, and the user imports what they export. The
+  steps reach every agent the same way: the MCP instructions, the `add_from_link` prompt and
+  `generators` with `action: "guide"`. `generate` takes a `.scad` path too.
+
 ## 0.3.0 (2026-12-03)
 
 Gyroid infill and Arachne walls, updates in one step, printers that refuse only3d's commands

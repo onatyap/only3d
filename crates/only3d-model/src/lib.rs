@@ -8,6 +8,7 @@
 
 pub mod csg;
 pub mod expr;
+pub mod generator;
 pub mod proc;
 pub mod project;
 pub mod scad;
@@ -29,6 +30,9 @@ pub enum ModelError {
     Csg { message: String, hint: String },
     #[error("import {path}: {message}")]
     Import { path: String, message: String },
+    /// A generator (a script only3d runs for its models) couldn't run; `code` says why.
+    #[error("{message}")]
+    Generator { code: &'static str, message: String },
 }
 
 impl ModelError {
@@ -40,6 +44,7 @@ impl ModelError {
             ModelError::Shape(_) => "bad_shape",
             ModelError::Csg { .. } => "boolean_failed",
             ModelError::Import { .. } => "import_failed",
+            ModelError::Generator { code, .. } => code,
         }
     }
 }

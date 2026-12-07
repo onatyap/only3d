@@ -81,7 +81,12 @@ impl From<only3d_model::ModelError> for ToolError {
         let hint = match e.code() {
             "bad_expression" => "check parameter names with `describe`; expressions support + - * / ^ min max sqrt sin cos",
             "boolean_failed" => "booleans need closed solids; avoid exactly coincident faces (overlap cutters by 0.01 mm or more)",
-            "import_failed" => "check the path (relative to the project file) and the file format (stl, obj, 3mf, scad)",
+            "import_failed" => "check the path (relative to the project file) and the file format (stl, obj, 3mf, step, scad, py)",
+            "generator_not_added" => "a generator runs code, so the user adds it once: ask them, then call generators with action add, its `tool` or `path`, and confirm: true",
+            "generator_failed" => "fix the values or the script; `generators` with its `tool` or `path` lists the parameters and their ranges",
+            "generator_fetch_failed" => "check the internet connection, then call generators with action add again",
+            "generator_bad_manifest" => "the format is described in generators/README.md of the only3d repository",
+            "generator_unknown" => "call `generators` to list them, or pass a script's `path`",
             _ => "check the shape against the `add_object` schema",
         };
         ToolError::new(e.code(), e.to_string(), hint)
@@ -136,6 +141,7 @@ impl Registry {
         let mut r = Registry { tools: Vec::new() };
         register_builtin(&mut r);
         crate::printer::register(&mut r);
+        crate::generators::register(&mut r);
         crate::spools::register(&mut r);
         crate::presets::register(&mut r);
         crate::workspace::register(&mut r);
@@ -664,7 +670,7 @@ pub struct SaveIn {
 pub struct SetParamsIn {
     /// Values; null removes one. Example: {"wall": 2.4}.
     pub params: BTreeMap<String, Value>,
-    /// A .scad object: set its variables instead (null = file value).
+    /// An object made from a .scad file or a generator: set its variables instead (null = file value).
     #[serde(default)]
     pub object: Option<String>,
 }
@@ -812,6 +818,9 @@ pub struct ImportIn {
     /// Close holes, turn faces outward (the file isn't changed).
     #[serde(default)]
     pub repair: bool,
+    /// .scad or generator script: variables to set.
+    #[serde(default)]
+    pub vars: BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1277,13 +1286,19 @@ fn t_open_project(s: &mut Studio, i: PathIn) -> Result<ToolOutput, ToolError> {
     Ok(ToolOutput::text(format!("Opened {}.\n{t}", i.path)).with_data(d))
 }
 
-/// The .scad files an object is made from (its shape and its parts).
+/// Is this a file whose variables an import can set: a .scad file or a generator script?
+pub fn has_vars(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    only3d_model::scad::is_scad(p) || only3d_model::generator::is_script(p)
+}
+
+/// The .scad files and generator scripts an object is made from (its shape and its parts).
 pub fn scad_files(o: &Object) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for n in std::iter::once(&o.shape).chain(o.parts.iter().map(|p| &p.shape)) {
         n.visit(&mut |n| {
             if let only3d_model::Shape::Import { path, .. } = &n.shape {
-                if only3d_model::scad::is_scad(std::path::Path::new(path)) && !out.contains(path) {
+                if has_vars(path) && !out.contains(path) {
                     out.push(path.clone());
                 }
             }
@@ -1293,7 +1308,7 @@ pub fn scad_files(o: &Object) -> Vec<String> {
 }
 
 /// One line per variable: name=value, with the file's value when it was changed.
-fn scad_vars_line(vars: &[only3d_model::scad::ScadVar], set: &BTreeMap<String, Value>) -> String {
+pub(crate) fn scad_vars_line(vars: &[only3d_model::scad::ScadVar], set: &BTreeMap<String, Value>) -> String {
     fn show(v: &Value) -> String {
         match v {
             Value::String(t) => format!("{t:?}"),
@@ -1318,19 +1333,20 @@ fn scad_vars_line(vars: &[only3d_model::scad::ScadVar], set: &BTreeMap<String, V
         .join(", ")
 }
 
-/// set_params with `object`: the OpenSCAD variables of an object's .scad import.
+/// set_params with `object`: the variables of an object's .scad or generator import. A
+/// generator's results from one run (a lamp's base and shade) change together.
 fn set_scad_vars(s: &mut Studio, id: &str, vals: BTreeMap<String, Value>) -> Result<ToolOutput, ToolError> {
     let o = s.project.object(id).ok_or_else(|| ToolError::new("not_found", format!("no object '{id}'"), "call `describe` to list ids"))?;
     let files = scad_files(o);
     let Some(file) = files.first().cloned() else {
-        return Err(ToolError::new("not_scad", format!("{id} is not made from a .scad file"), "without `object`, set_params sets the project's parameters"));
+        return Err(ToolError::new("not_scad", format!("{id} is not made from a .scad file or a generator"), "without `object`, set_params sets the project's parameters"));
     };
     focus_object(s, id);
     let decl = s.evaluator.scad_vars(&file)?;
     let names = || decl.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(", ");
     for (k, v) in &vals {
         let Some(d) = decl.iter().find(|d| &d.name == k) else {
-            return Err(ToolError::new("unknown_variable", format!("{file} has no customizer variable '{k}' (it has: {})", names()), "names are case-sensitive; variables in its [Hidden] section can't be set"));
+            return Err(ToolError::new("unknown_variable", format!("{file} has no variable '{k}' (it has: {})", names()), "names are case-sensitive; a .scad file's [Hidden] section and a script's _names can't be set"));
         };
         let bad = |why: &str| ToolError::new("bad_value", format!("{k}: {why}"), "numbers may be expressions over the project parameters, e.g. \"wall*2\"");
         let num_ok = |x: &Value| match x {
@@ -1348,29 +1364,53 @@ fn set_scad_vars(s: &mut Studio, id: &str, vals: BTreeMap<String, Value>) -> Res
         }
     }
     let initial: BTreeMap<String, Value> = decl.iter().map(|d| (d.name.clone(), d.initial.clone())).collect();
-    let o = s.project.object_mut(id).expect("checked");
+    // a generator's other results from the same run: objects importing the same script with
+    // the same values
+    let script = only3d_model::generator::is_script(std::path::Path::new(&file));
+    let vars_of = |o: &Object| -> Option<BTreeMap<String, Value>> {
+        let mut found = None;
+        for n in std::iter::once(&o.shape).chain(o.parts.iter().map(|p| &p.shape)) {
+            n.visit(&mut |n| {
+                if let only3d_model::Shape::Import { path, vars, .. } = &n.shape {
+                    if *path == file && found.is_none() {
+                        found = Some(vars.clone());
+                    }
+                }
+            });
+        }
+        found
+    };
+    let before = vars_of(s.project.object(id).expect("checked"));
+    let together: Vec<String> = s.project.objects.iter().filter(|o| o.id == id || (script && before.is_some() && vars_of(o) == before)).map(|o| o.id.clone()).collect();
     let mut now = BTreeMap::new();
-    for n in std::iter::once(&mut o.shape).chain(o.parts.iter_mut().map(|p| &mut p.shape)) {
-        n.visit_mut(&mut |n| {
-            if let only3d_model::Shape::Import { path, vars, .. } = &mut n.shape {
-                if only3d_model::scad::is_scad(std::path::Path::new(path)) {
-                    for (k, v) in &vals {
-                        // the file's own value needs no override
-                        if v.is_null() || initial.get(k).is_some_and(|i| i == v || (i.as_f64().is_some() && i.as_f64() == v.as_f64())) {
-                            vars.remove(k);
-                        } else {
-                            vars.insert(k.clone(), v.clone());
+    for oid in &together {
+        let o = s.project.object_mut(oid).expect("listed");
+        for n in std::iter::once(&mut o.shape).chain(o.parts.iter_mut().map(|p| &mut p.shape)) {
+            n.visit_mut(&mut |n| {
+                if let only3d_model::Shape::Import { path, vars, .. } = &mut n.shape {
+                    if has_vars(path) && (oid == id || *path == file) {
+                        for (k, v) in &vals {
+                            // the file's own value needs no override
+                            if v.is_null() || initial.get(k).is_some_and(|i| i == v || (i.as_f64().is_some() && i.as_f64() == v.as_f64())) {
+                                vars.remove(k);
+                            } else {
+                                vars.insert(k.clone(), v.clone());
+                            }
+                        }
+                        if oid == id {
+                            now = vars.clone();
                         }
                     }
-                    now = vars.clone();
                 }
-            }
-        });
+            });
+        }
     }
     s.changed("set_params");
     let objs = s.evaluated()?;
     let line = objs.iter().find(|o| o.id == id).map(obj_line).unwrap_or_default();
-    Ok(ToolOutput::text(format!("{id} ({file}): {}\n{line}", scad_vars_line(&decl, &now))).with_data(json!({"id": id, "vars": now})))
+    let also: Vec<&String> = together.iter().filter(|o| *o != id).collect();
+    let with = if also.is_empty() { String::new() } else { format!("\nChanged with it (same run): {}", also.iter().map(|o| o.as_str()).collect::<Vec<_>>().join(", ")) };
+    Ok(ToolOutput::text(format!("{id} ({file}): {}\n{line}{with}", scad_vars_line(&decl, &now))).with_data(json!({"id": id, "vars": now, "ids": together})))
 }
 
 fn t_save_project(s: &mut Studio, i: SaveIn) -> Result<ToolOutput, ToolError> {
@@ -2016,13 +2056,16 @@ fn t_duplicate(s: &mut Studio, i: DuplicateIn) -> Result<ToolOutput, ToolError> 
     Ok(ToolOutput::text(text).with_data(json!({"ids": new_ids, "not_placed": missing})))
 }
 
-fn t_import(s: &mut Studio, i: ImportIn) -> Result<ToolOutput, ToolError> {
+pub(crate) fn t_import(s: &mut Studio, i: ImportIn) -> Result<ToolOutput, ToolError> {
     let full = only3d_model::shape::resolve_path(&s.evaluator.base_dir, &i.path);
     if !full.exists() {
         return Err(ToolError::new("not_found", format!("{} does not exist", full.display()), "paths are relative to the project file (or absolute)"));
     }
     let stem = full.file_stem().and_then(|x| x.to_str()).unwrap_or("part").to_string();
-    let objs = s.evaluator.load_file(&full.display().to_string())?;
+    if !i.vars.is_empty() && !has_vars(&i.path) {
+        return Err(ToolError::new("bad_value", "`vars` only apply to .scad files and generator scripts", "leave `vars` out for this file"));
+    }
+    let objs = s.evaluator.load_file_with(&full.display().to_string(), &i.vars, &s.project.params)?;
     // colours and filament slots from slicer projects (Bambu Studio / Orca) or 3MF materials
     let FileFilaments { slots: slot_of, note: mut colour_note, plates, warnings, map: slot_map } = import_filaments(s, &full, &objs);
     // multi-part objects keep their parts, one body each (as in the slicer), so each is checked
@@ -2039,7 +2082,7 @@ fn t_import(s: &mut Studio, i: ImportIn) -> Result<ToolOutput, ToolError> {
         let path = full.display().to_string();
         let parts = (0..o.parts.len())
             .filter(|j| *j != main_j)
-            .map(|j| only3d_model::Part { name: o.parts[j].name.clone(), shape: only3d_model::Shape::Import { vars: Default::default(), path: path.clone(), object: None, index: Some(k), parts: Some(vec![j]), repair: i.repair }.into(), filament: slot(o.parts[j].filament) })
+            .map(|j| only3d_model::Part { name: o.parts[j].name.clone(), shape: only3d_model::Shape::Import { vars: i.vars.clone(), path: path.clone(), object: None, index: Some(k), parts: Some(vec![j]), repair: i.repair }.into(), filament: slot(o.parts[j].filament) })
             .collect();
         Some((vec![main_j], parts))
     };
@@ -2076,8 +2119,8 @@ fn t_import(s: &mut Studio, i: ImportIn) -> Result<ToolOutput, ToolError> {
             let id = s.project.unique_id(&format!("{stem}_{}", k + 1));
             let main = slot_of.get(k).copied().flatten();
             let (shape, parts) = match split(k, main) {
-                Some((mp, parts)) => (only3d_model::Shape::Import { vars: Default::default(), path: full.display().to_string(), object: None, index: Some(k), parts: Some(mp), repair: i.repair }, parts),
-                None => (only3d_model::Shape::Import { vars: Default::default(), path: full.display().to_string(), object: None, index: Some(k), parts: None, repair: i.repair }, Vec::new()),
+                Some((mp, parts)) => (only3d_model::Shape::Import { vars: i.vars.clone(), path: full.display().to_string(), object: None, index: Some(k), parts: Some(mp), repair: i.repair }, parts),
+                None => (only3d_model::Shape::Import { vars: i.vars.clone(), path: full.display().to_string(), object: None, index: Some(k), parts: None, repair: i.repair }, Vec::new()),
             };
             let mut obj = Object::new(id.clone(), shape.into());
             obj.parts = parts;
@@ -2130,8 +2173,8 @@ fn t_import(s: &mut Studio, i: ImportIn) -> Result<ToolOutput, ToolError> {
     }
     let filament = slot_of.first().copied().flatten();
     let (node, parts): (Node, Option<Vec<only3d_model::Part>>) = match (objs.len(), &i.object, split(0, filament)) {
-        (1, None, Some((mp, parts))) => (only3d_model::Shape::Import { vars: Default::default(), path: full.display().to_string(), object: None, index: Some(0), parts: Some(mp), repair: i.repair }.into(), Some(parts)),
-        _ => (only3d_model::Shape::Import { vars: Default::default(), path: full.display().to_string(), object: i.object.clone(), index: None, parts: None, repair: i.repair }.into(), None),
+        (1, None, Some((mp, parts))) => (only3d_model::Shape::Import { vars: i.vars.clone(), path: full.display().to_string(), object: None, index: Some(0), parts: Some(mp), repair: i.repair }.into(), Some(parts)),
+        _ => (only3d_model::Shape::Import { vars: i.vars.clone(), path: full.display().to_string(), object: i.object.clone(), index: None, parts: None, repair: i.repair }.into(), None),
     };
     let mut out = t_add_object(s, AddObjectIn { id: i.id, name: Some(stem), shape: node, position: i.position, rotation: None, filament, parts, render: false })?;
     if let (Some(at), Some(id)) = (i.position, out.data.get("id").and_then(|v| v.as_str()).map(String::from)) {
@@ -2147,10 +2190,11 @@ fn t_import(s: &mut Studio, i: ImportIn) -> Result<ToolOutput, ToolError> {
         }
     }
     out.text.push_str(&colour_note);
-    if only3d_model::scad::is_scad(&full) {
+    if has_vars(&i.path) {
         if let Ok(vars) = s.evaluator.scad_vars(&full.display().to_string()) {
             if !vars.is_empty() {
-                out.text.push_str(&format!("\nOpenSCAD variables (set_params with \"object\"): {}", scad_vars_line(&vars, &BTreeMap::new())));
+                let what = if only3d_model::scad::is_scad(&full) { "OpenSCAD variables" } else { "Parameters" };
+                out.text.push_str(&format!("\n{what} (set_params with \"object\"): {}", scad_vars_line(&vars, &i.vars)));
                 if let Some(o) = out.data.as_object_mut() {
                     o.insert("scad_vars".into(), json!(*vars));
                 }
@@ -3471,13 +3515,13 @@ fn register_builtin(r: &mut Registry) {
         def::<NewProjectIn>("new_project", "New project", "Start an empty project (Bambu Lab H2D, Textured PEI Plate, PLA Basic).", true, false, t_new_project),
         def::<PathIn>("open_project", "Open project", "Open an only3d project file (*.only3d.json).", true, true, t_open_project),
         def::<SaveIn>("save_project", "Save project", "Save the project as JSON (*.only3d.json).", false, true, t_save_project),
-        def::<SetParamsIn>("set_params", "Set parameters", "Set or remove project parameters used in shape expressions (wall=2.4); dependents rebuild. With `object`: a .scad object's variables.", true, false, t_set_params),
+        def::<SetParamsIn>("set_params", "Set parameters", "Set or remove project parameters used in shape expressions (wall=2.4); dependents rebuild. With `object`: the variables of a .scad or generator object, which re-runs it.", true, false, t_set_params),
         def::<AddObjectIn>("add_object", "Add object", ADD_OBJECT_DOC, true, false, t_add_object),
         def::<UpdateObjectIn>("update_object", "Update object", "Change an object's shape, place, turn, scale, mirror, filament or spool, visibility, lock or slicer settings, or push/pull a flat face.", true, false, t_update_object),
         def::<IdsIn>("remove_object", "Remove objects", "Delete objects from the plate (undoable).", true, false, t_remove_object),
         def::<DuplicateIn>("duplicate_object", "Duplicate object", "Add copies of an object in free space next to it (nothing moves), in a row, a grid, or filling the plate.", true, false, t_duplicate),
         def::<SplitIn>("split_object", "Split object", "Cut an object in two along a plane: halves `<id>_a` and `<id>_b`, side by side.", true, false, t_split),
-        def::<ImportIn>("import_file", "Import file", "Add a model file (STL, OBJ, 3MF, STEP, .scad) as an object; file edits are picked up. Lands clear of other objects.", true, false, t_import),
+        def::<ImportIn>("import_file", "Import file", "Add a model file (STL, OBJ, 3MF, STEP, .scad, or an added generator script) as an object; file edits are picked up. Lands clear of other objects.", true, false, t_import),
         def::<crate::arrange::ArrangeIn>("arrange", "Arrange", "Pack the active plate (default), or place `ids` against an anchor (object or plate) with `op`. Left/right = -X/+X, front/back = -Y/+Y (front edge y=0). Locked objects stay.", true, false, t_arrange),
         def::<Empty>("plates", "Plates", "Build plates: names, objects on each, the active one (slice, check, print, arrange and render act on it).", false, false, t_plates),
         def::<PlateIn>("plate", "Plate", "Add, select, rename, duplicate or remove a build plate, or move objects onto one. Tools that name an object switch to its plate.", true, false, t_plate),
