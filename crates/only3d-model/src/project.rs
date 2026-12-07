@@ -763,7 +763,7 @@ pub fn check(project: &Project, objs: &[EvaluatedObject], bed: &Bed) -> Vec<Find
                 "not_watertight",
                 id,
                 format!("'{}' is not watertight ({} open edges, {} non-manifold, {} flipped)", o.id, r.boundary_edges, r.non_manifold_edges, r.flipped_edges),
-                "the slicer may misread walls; rebuild from primitives or repair the source mesh",
+                "the slicer may misread walls; for an imported or generated file, import_file with repair: true mends it, otherwise rebuild from primitives",
             );
         }
         if r.components > 1 {
