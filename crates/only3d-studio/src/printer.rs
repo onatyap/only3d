@@ -168,6 +168,10 @@ pub(crate) fn session<'a>(s: &'a mut Studio, name: Option<&str>) -> Result<&'a m
         }
         // log state changes, stages, alerts and progress for agents (wait_for_event)
         crate::events::watch_printer(s.events.clone(), cfg.name.clone(), client.subscribe());
+        // Bambu's code list for this model, so alerts have their texts: checked once a day,
+        // off this thread (connecting never waits for Bambu's server)
+        let dev = only3d_bambu::hms::dev_of(&cfg.serial);
+        std::thread::spawn(move || refresh_hms(&dev, Duration::from_secs(20)));
         let _ = client.wait_for(|st| st.gcode_state != only3d_bambu::GcodeState::Unknown, Duration::from_secs(8));
         s.printer = Some(PrinterSession { cfg, client });
     }
@@ -182,49 +186,52 @@ fn temp(t: &only3d_bambu::Temperature) -> String {
     }
 }
 
-/// Bambu Studio's local HMS database (`ecode` → text), from its data folder or the app bundle.
-/// Empty when Bambu Studio isn't installed.
-fn hms_db() -> &'static std::collections::HashMap<String, String> {
-    static DB: std::sync::OnceLock<std::collections::HashMap<String, String>> = std::sync::OnceLock::new();
-    DB.get_or_init(|| {
-        let mut m = std::collections::HashMap::new();
-        let dirs = [only3d_bambu::bambu_studio_dir().join("hms"), PathBuf::from("/Applications/BambuStudio.app/Contents/Resources/hms")];
-        for e in dirs.iter().flat_map(std::fs::read_dir).flatten().flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if !name.starts_with("hms_en_") {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
-            let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
-            fn walk(v: &Value, m: &mut std::collections::HashMap<String, String>) {
-                match v {
-                    Value::Object(o) => {
-                        // some files list a code with an empty text (F-31): keep looking for one with text
-                        if let (Some(c), Some(t)) = (o.get("ecode").and_then(|x| x.as_str()), o.get("intro").and_then(|x| x.as_str()).map(str::trim).filter(|t| !t.is_empty())) {
-                            m.entry(c.to_ascii_uppercase()).or_insert_with(|| t.to_string());
-                        }
-                        o.values().for_each(|x| walk(x, m));
-                    }
-                    Value::Array(a) => a.iter().for_each(|x| walk(x, m)),
-                    _ => {}
-                }
-            }
-            walk(&v, &mut m);
+/// Where only3d keeps the code lists it downloads: `~/.only3d/hms/`.
+fn hms_cache_dir() -> PathBuf {
+    crate::config_dir().join("hms")
+}
+
+/// Bambu's HMS code lists on this computer (`only3d_bambu::hms`): the ones only3d downloaded,
+/// then Bambu Studio's, from its data folder or the app bundle. Empty when there is neither.
+fn hms_db() -> std::sync::Arc<only3d_bambu::hms::Db> {
+    let mut db = HMS_DB.lock().unwrap_or_else(|e| e.into_inner());
+    db.get_or_insert_with(|| std::sync::Arc::new(only3d_bambu::hms::Db::load(&[hms_cache_dir(), only3d_bambu::bambu_studio_dir().join("hms"), PathBuf::from("/Applications/BambuStudio.app/Contents/Resources/hms")]))).clone()
+}
+static HMS_DB: std::sync::Mutex<Option<std::sync::Arc<only3d_bambu::hms::Db>>> = std::sync::Mutex::new(None);
+
+/// Asks Bambu for the code list of printer model `dev` ("094") when the one here is older than
+/// a day, waiting at most `timeout`, and reads it in. Returns why, when it could not.
+fn refresh_hms(dev: &str, timeout: Duration) -> Option<String> {
+    use only3d_bambu::hms::Refresh;
+    match only3d_bambu::hms::refresh(&hms_cache_dir(), dev, timeout) {
+        Refresh::Updated => {
+            *HMS_DB.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            None
         }
-        m
-    })
+        Refresh::Failed(e) => Some(e),
+        Refresh::Fresh | Refresh::Latest | Refresh::Off => None,
+    }
 }
 
 /// Human description of an HMS or print-error code ("0500_0500_0001_0007", "0700_8011") from
-/// Bambu Studio's local HMS database, when installed and when it has text for the code.
+/// Bambu's code lists, when one is here and has text for the code.
 pub fn hms_text(id: &str) -> Option<String> {
-    hms_db().get(&id.replace('_', "").to_ascii_uppercase()).cloned()
+    match hms_db().lookup(id, None) {
+        only3d_bambu::hms::Lookup::Text(t) => Some(t),
+        _ => None,
+    }
 }
 
-/// What to show for an alert code: its text, or why there is none (F-31: a code showed only
-/// "common (mainboard)", as if that were its meaning).
+/// What to show for an alert code: its text, or why there is none and what is known about it
+/// (F-31: a code showed only "common (mainboard)", as if that were its meaning).
 pub fn alert_text(id: &str) -> String {
-    describe_code(hms_db(), id)
+    describe_code(&hms_db(), id, None).sentence()
+}
+
+/// [`alert_text`] without the page and the neighbouring codes, for the brief status
+/// (`printer_alert` has the rest).
+fn alert_brief(id: &str) -> String {
+    describe_code(&hms_db(), id, None).text
 }
 
 /// Texts only3d knows for codes Bambu's list leaves without one.
@@ -237,12 +244,77 @@ fn known_text(id: &str) -> Option<&'static str> {
     }
 }
 
-fn describe_code(db: &std::collections::HashMap<String, String>, id: &str) -> String {
-    match db.get(&id.replace('_', "").to_ascii_uppercase()) {
-        Some(t) => t.clone(),
-        None if known_text(id).is_some() => known_text(id).unwrap_or_default().to_string(),
-        None if db.is_empty() => "no description here (install Bambu Studio for the code texts, or look the code up on wiki.bambulab.com)".into(),
-        None => "no description: Bambu's code list has no text for it (look it up on wiki.bambulab.com)".into(),
+/// What only3d can say about an alert code.
+#[derive(Debug, Clone, PartialEq)]
+struct CodeInfo {
+    /// Bambu's text (or only3d's own for a code it knows), else what is known without one.
+    text: String,
+    /// Whether `text` describes the alert. When not, `url` and `related` are what there is.
+    described: bool,
+    /// The page Bambu Studio opens for the code.
+    url: String,
+    /// Bambu's texts for the nearest codes of the same part of the printer: a hint at the
+    /// subject of a code it left without text.
+    related: Vec<(String, String)>,
+}
+
+impl CodeInfo {
+    /// Everything in one line, for status texts and the event log.
+    fn sentence(&self) -> String {
+        if self.described {
+            return self.text.clone();
+        }
+        let mut t = self.text.clone();
+        if !self.related.is_empty() {
+            t.push_str(&format!(" The nearest codes Bambu describes are {}.", self.related.iter().map(|(c, x)| format!("{c} \"{}\"", x.trim_end_matches('.'))).collect::<Vec<_>>().join(" and ")));
+        }
+        t.push_str(&format!(" Bambu's page for it: {} (the printer's screen may say more)", self.url));
+        t
+    }
+}
+
+fn describe_code(db: &only3d_bambu::hms::Db, id: &str, dev: Option<&str>) -> CodeInfo {
+    use only3d_bambu::hms::Lookup;
+    let url = only3d_bambu::hms::wiki_url(id, dev);
+    let found = db.lookup(id, dev);
+    if let Some(text) = match &found {
+        Lookup::Text(t) => Some(t.clone()),
+        _ => known_text(id).map(str::to_string),
+    } {
+        return CodeInfo { text, described: true, url, related: Vec::new() };
+    }
+    // what the code itself says: "a serious alert from the mainboard"
+    let hex = only3d_bambu::hms::ecode(id);
+    let what = match (hex.len(), u32::from_str_radix(hex.get(..8).unwrap_or(""), 16), u32::from_str_radix(hex.get(8..).unwrap_or(""), 16)) {
+        (16, Ok(attr), Ok(code)) => {
+            let h = only3d_bambu::HmsError::new(attr, code);
+            let from = if h.module == "unknown" { format!("module {:02X}", attr >> 24) } else { format!("the {}", module_name(&h.module)) };
+            match h.severity.as_str() {
+                "unknown" => format!("an alert from {from}"),
+                "info" => format!("a notice from {from}"),
+                sev => format!("a {sev} alert from {from}"),
+            }
+        }
+        _ => "a print error".to_string(),
+    };
+    let text = match found {
+        Lookup::Untitled => format!("No description: Bambu's code list has this code with an empty text. It is {what}."),
+        _ if db.is_empty() => format!(
+            "No description here: Bambu's code list isn't on this computer ({}). It is {what}.",
+            if only3d_bambu::hms::downloads_on() { "only3d downloads it when a printer connects and Bambu's server answers; Bambu Studio brings one too" } else { "downloading it is turned off; Bambu Studio brings one" }
+        ),
+        _ => format!("No description: Bambu's code list doesn't have this code. It is {what}."),
+    };
+    CodeInfo { text, described: false, url, related: db.related(id, dev, 2) }
+}
+
+/// The module names of `HmsError`, as words.
+fn module_name(module: &str) -> &str {
+    match module {
+        "mc" => "motion controller",
+        "ams" => "AMS",
+        "xcam" => "camera AI (xcam)",
+        m => m,
     }
 }
 
@@ -636,11 +708,11 @@ pub fn brief_status(name: &str, st: &PrinterStatus) -> (String, Value) {
 Bed {}; {}", temp(&st.bed), nozzles.join("; ")));
     if let Some(pe) = &st.print_error {
         t.push_str(&format!("
-Print error {}: {}", pe.id, alert_text(&pe.id)));
+Print error {}: {}", pe.id, alert_brief(&pe.id)));
     }
     for h in &st.hms {
         t.push_str(&format!("
-HMS {} {}: {}", h.id, h.severity, alert_text(&h.id)));
+HMS {} {}: {}", h.id, h.severity, alert_brief(&h.id)));
     }
     let data = json!({
         "state": st.gcode_state.as_str(), "stage": st.stage_name, "progress_percent": st.progress_percent,
@@ -1792,19 +1864,38 @@ fn t_alert(s: &mut Studio, i: AlertIn) -> Result<ToolOutput, ToolError> {
     let ps = session(s, i.name.as_deref())?;
     let st = ps.client.status();
     let raw = ps.client.raw_state();
-    let dev: String = ps.cfg.serial.chars().take(3).collect();
+    let dev = only3d_bambu::hms::dev_of(&ps.cfg.serial);
     let job_id = raw.pointer("/print/job_id").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default();
+    // a code Bambu's lists here have no text for: ask Bambu for this model's list, once a day
+    let codes: Vec<&str> = st.print_error.iter().map(|pe| pe.id.as_str()).chain(st.hms.iter().map(|h| h.id.as_str())).collect();
+    let lookup_failed = if codes.iter().any(|c| !describe_code(&hms_db(), c, Some(&dev)).described) { refresh_hms(&dev, Duration::from_secs(8)) } else { None };
+    let db = hms_db();
+    let describe = |id: &str| {
+        let c = describe_code(&db, id, Some(&dev));
+        let more = if c.described { json!({}) } else { json!({"url": c.url, "related": c.related.iter().map(|(code, text)| json!({"code": code, "text": text})).collect::<Vec<_>>()}) };
+        (c.text, c.described, more)
+    };
     // the alert that pauses the job is `print_error`; HMS entries are listed with it
     let mut alerts: Vec<Value> = Vec::new();
+    let with = |mut a: Value, more: Value| {
+        if let (Some(a), Some(more)) = (a.as_object_mut(), more.as_object()) {
+            a.extend(more.clone());
+        }
+        a
+    };
     if let Some(pe) = &st.print_error {
         let hex = pe.id.replace('_', "");
         let offered = only3d_bambu::recovery::offered_actions(&dev, &hex);
-        let text = hms_text(&pe.id).or_else(|| print_error_text(&dev, &hex)).unwrap_or_else(|| alert_text(&pe.id));
-        alerts.push(json!({"kind": "print_error", "code": pe.id, "text": text,
-            "actions": offered.as_ref().map(|o| o.iter().map(|(a, label)| json!({"action": a.name(), "label": label})).collect::<Vec<_>>())}));
+        let (text, described, more) = describe(&pe.id);
+        alerts.push(with(
+            json!({"kind": "print_error", "code": pe.id, "text": text, "described": described,
+            "actions": offered.as_ref().map(|o| o.iter().map(|(a, label)| json!({"action": a.name(), "label": label})).collect::<Vec<_>>())}),
+            more,
+        ));
     }
     for h in &st.hms {
-        alerts.push(json!({"kind": "hms", "code": h.id, "severity": h.severity, "module": h.module, "text": alert_text(&h.id)}));
+        let (text, described, more) = describe(&h.id);
+        alerts.push(with(json!({"kind": "hms", "code": h.id, "severity": h.severity, "module": h.module, "text": text, "described": described}), more));
     }
     let action = i.action.as_deref().unwrap_or("list");
     if action == "list" {
@@ -1815,12 +1906,15 @@ fn t_alert(s: &mut Studio, i: AlertIn) -> Result<ToolOutput, ToolError> {
                 .iter()
                 .map(|a| {
                     let acts = a["actions"].as_array().map(|x| x.iter().map(|y| format!("{} (\"{}\")", y["action"].as_str().unwrap_or(""), y["label"].as_str().unwrap_or(""))).collect::<Vec<_>>().join(", "));
-                    format!("{} {}: {}{}", a["kind"].as_str().unwrap_or(""), a["code"].as_str().unwrap_or(""), a["text"].as_str().unwrap_or(""), acts.map(|x| format!("\n  actions: {x}")).unwrap_or_default())
+                    let related: String = a["related"].as_array().into_iter().flatten().map(|r| format!("\n  near it: {} \"{}\"", r["code"].as_str().unwrap_or(""), r["text"].as_str().unwrap_or(""))).collect();
+                    let page = a["url"].as_str().map(|u| format!("\n  Bambu's page: {u}")).unwrap_or_default();
+                    format!("{} {}: {}{related}{page}{}", a["kind"].as_str().unwrap_or(""), a["code"].as_str().unwrap_or(""), a["text"].as_str().unwrap_or(""), acts.map(|x| format!("\n  actions: {x}")).unwrap_or_default())
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
+                + &lookup_failed.as_ref().map(|e| format!("\n(Bambu's newest code list could not be downloaded: {e}. only3d tries again in ten minutes.)")).unwrap_or_default()
         };
-        return Ok(ToolOutput::text(text).with_data(json!({"alerts": alerts, "state": st.gcode_state.as_str()})));
+        return Ok(ToolOutput::text(text).with_data(json!({"alerts": alerts, "state": st.gcode_state.as_str(), "code_list_error": lookup_failed})));
     }
     let a = only3d_bambu::recovery::AlertAction::parse(action).ok_or_else(|| ToolError::new("bad_input", format!("unknown alert action '{action}'"), "use list to see the actions the current alert offers"))?;
     let Some(pe) = &st.print_error else {
@@ -1841,20 +1935,6 @@ fn t_alert(s: &mut Studio, i: AlertIn) -> Result<ToolOutput, ToolError> {
         Err(e) => return Err(ToolError::new(e.code(), e.to_string(), e.hint())),
     };
     Ok(ToolOutput::text(format!("{}: {action} on alert {}: {ack}.", ps.cfg.name, pe.id)).with_data(json!({"payload": payload, "reply": ack})))
-}
-
-/// Text of a `print_error` code from Bambu Studio's per-model HMS file (device_error list).
-fn print_error_text(dev: &str, hex: &str) -> Option<String> {
-    for p in [only3d_bambu::bambu_studio_dir().join(format!("hms/hms_en_{dev}.json")), PathBuf::from(format!("/Applications/BambuStudio.app/Contents/Resources/hms/hms_en_{dev}.json"))] {
-        let Ok(t) = std::fs::read_to_string(p) else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
-        if let Some(list) = v.pointer("/data/device_error/en").and_then(Value::as_array) {
-            if let Some(e) = list.iter().find(|e| e.get("ecode").and_then(Value::as_str).is_some_and(|c| c.eq_ignore_ascii_case(hex))) {
-                return e.get("intro").and_then(Value::as_str).map(str::to_string);
-            }
-        }
-    }
-    None
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -2066,16 +2146,42 @@ mod tests {
     }
 
     /// F-31: a code with no text says so; an empty text in Bambu's list isn't a description.
+    /// Without one, the alert says what the code itself tells, what Bambu says of the codes
+    /// next to it, and where Bambu's page is.
     #[test]
     fn alert_codes_without_text_say_so() {
-        let mut db = std::collections::HashMap::new();
-        assert!(describe_code(&db, "0500_0200_0003_000A").contains("install Bambu Studio"));
-        db.insert("07008011".to_string(), "AMS filament ran out.".to_string());
-        assert_eq!(describe_code(&db, "0700_8011"), "AMS filament ran out.");
-        assert!(describe_code(&db, "0500_0200_0003_000A").starts_with("no description: Bambu's code list has no text"));
+        use only3d_bambu::hms::Db;
+        let none = Db::default();
+        let c = describe_code(&none, "0500_0200_0003_000A", None);
+        assert!(!c.described && c.text.contains("isn't on this computer") && c.text.contains("a common alert from the mainboard"), "{}", c.text);
+        let dir = std::env::temp_dir().join(format!("only3d-alert-codes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = json!([
+            {"ecode": "0500060000020014", "intro": ""},
+            {"ecode": "0500060000020034", "intro": "Live View camera is not connected. Please check the hardware and cable connections."},
+            {"ecode": "0500060000020004", "intro": "The Live View camera is not in place."},
+            {"ecode": "05000600000200A1", "intro": "Far away."},
+        ]);
+        std::fs::write(dir.join("hms_en_094.json"), json!({"ver": "202611010000", "data": {"device_hms": {"en": rows}, "device_error": {"en": [{"ecode": "07008011", "intro": "AMS filament ran out."}]}}}).to_string()).unwrap();
+        let db = Db::load(std::slice::from_ref(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        let c = describe_code(&db, "0700_8011", Some("094"));
+        assert!(c.described && c.text == "AMS filament ran out." && c.sentence() == c.text);
+        // listed with an empty text
+        let c = describe_code(&db, "0500_0600_0002_0014", Some("094"));
+        assert!(!c.described && c.text == "No description: Bambu's code list has this code with an empty text. It is a serious alert from the mainboard.", "{}", c.text);
+        assert_eq!(c.related.iter().map(|(code, _)| code.as_str()).collect::<Vec<_>>(), ["0500_0600_0002_0004", "0500_0600_0002_0034"]);
+        assert_eq!(c.url, "https://e.bambulab.com/index.php?e=0500060000020014&d=094&s=device_hms&lang=en");
+        let line = c.sentence();
+        assert!(line.contains("0500_0600_0002_0004 \"The Live View camera is not in place\" and 0500_0600_0002_0034") && line.contains(&c.url), "{line}");
+        // not listed at all, from a module without a name
+        let c = describe_code(&db, "1200_0200_0004_000A", Some("094"));
+        assert!(c.text == "No description: Bambu's code list doesn't have this code. It is a notice from module 12." && c.related.is_empty(), "{}", c.text);
+        assert!(describe_code(&db, "0300_4000", None).text.ends_with("It is a print error."));
         // F-55: a code only3d knows, with or without Bambu's list
-        assert!(describe_code(&db, "0500_0500_0001_0007").contains("Developer Mode"));
-        assert!(describe_code(&std::collections::HashMap::new(), "0500_0500_0001_0007").contains("refused a command"));
+        assert!(describe_code(&db, "0500_0500_0001_0007", None).text.contains("Developer Mode"));
+        let c = describe_code(&none, "0500_0500_0001_0007", None);
+        assert!(c.described && c.text.contains("refused a command"));
     }
 
     /// F-28: an alert already standing doesn't end a wait; a new one, or a new print error, does.

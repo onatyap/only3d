@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Texts for more printer alerts:** only3d now downloads Bambu's code list for a connected
+  printer's model (the list Bambu Studio and Handy use), at most once a day, so alerts have
+  their texts without Bambu Studio installed and as new as Bambu's. It sends the model part of
+  the serial and nothing else; `ONLY3D_HMS_URL=off` turns it off. A code Bambu leaves without
+  text (0500_0600_0002_0014, for one, is in every model's list with an empty one) no longer
+  reads "look it up": the alert says Bambu gives none, what the code itself tells (a serious
+  alert from the mainboard), what Bambu says of the nearest codes of the same part, and links
+  Bambu's page for it. `printer_alert` returns these as `described`, `related` and `url`.
+
 ## 0.3.0 (2026-12-03)
 
 Gyroid infill and Arachne walls, updates in one step, printers that refuse only3d's commands

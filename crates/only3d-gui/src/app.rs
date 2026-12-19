@@ -1027,14 +1027,19 @@ impl App {
                         app.printer_data = Some(json!({
                             "gcode_state": "PAUSE", "subtask_name": "keychains", "progress_percent": 42, "layer": 20, "total_layers": 47, "remaining_minutes": 38, "sdcard": false,
                             "print_error": {"code": 0x0700_8011u32, "id": "0700_8011"},
-                            "hms": [{"attr": 0, "code": 0, "id": "0700_2000_0002_0001", "severity": "common", "module": "ams"}],
+                            "hms": [{"attr": 0, "code": 0, "id": "0700_2000_0002_0001", "severity": "common", "module": "ams"}, {"attr": 0, "code": 0, "id": "0500_0600_0002_0014", "severity": "serious", "module": "mainboard"}],
                         }));
                         app.printer_status = Some(Ok("h2d: PAUSE".into()));
                         app.printer_alerts = Some((
-                            "0700_8011 0700_2000_0002_0001".into(),
+                            "0700_8011 0700_2000_0002_0001 0500_0600_0002_0014".into(),
                             vec![
                                 json!({"kind": "print_error", "code": "0700_8011", "text": "AMS A ran out of filament. Please insert a new filament into the same AMS slot.", "actions": [{"action": "resume", "label": "Filament loaded, resume"}, {"action": "stop", "label": "Stop printing"}]}),
                                 json!({"kind": "hms", "code": "0700_2000_0002_0001", "severity": "common", "module": "ams", "text": "AMS A Slot 1 filament has run out. Please insert a new filament."}),
+                                // a code Bambu lists without a text
+                                json!({"kind": "hms", "code": "0500_0600_0002_0014", "severity": "serious", "module": "mainboard", "described": false,
+                                    "text": "No description: Bambu's code list has this code with an empty text. It is a serious alert from the mainboard.",
+                                    "url": "https://e.bambulab.com/index.php?e=0500060000020014&d=094&s=device_hms&lang=en",
+                                    "related": [{"code": "0500_0600_0002_0013", "text": "A neighbouring code's text, as Bambu words it."}]}),
                             ],
                         ));
                         app.printer_polled = Some(Instant::now() + Duration::from_secs(3600));

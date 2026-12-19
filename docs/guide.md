@@ -236,6 +236,8 @@ The server speaks MCP 2025-06-18 over stdio and covers:
 
 **Agents can handle printer alerts.**
 - `printer_alert` lists the current alerts with Bambu's text and the actions Bambu Studio offers for each. The action table is read from your Bambu Studio installation, per printer model.
+- The texts come from Bambu's code list for your printer's model. only3d downloads it from Bambu (`e.bambulab.com`, the list Bambu Studio and Handy use) when a printer connects, at most once a day, into `~/.only3d/hms/`, and also reads the lists Bambu Studio left on this computer. The request carries the model part of the serial ("094" for an H2D) and nothing else. `ONLY3D_HMS_URL=off` turns the download off.
+- Bambu lists some codes with an empty text. For those, and for codes it doesn't list, the alert says so and gives what there is: the severity and module the code itself carries, Bambu's texts for the nearest codes of the same part of the printer, and Bambu's page for the code.
 - With your approval it performs one of those actions: resume, stop, ignore and resume, don't remind, OK, or AMS done/retry/abort. The commands match what Bambu Studio sends.
 - `printer_nozzle` switches the active nozzle.
 - `printer_ams` load and unload use Bambu Studio's addressing for AMS slots, AMS-HT units and both external holders. These payloads were checked against bambuddy.

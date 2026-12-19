@@ -32,7 +32,10 @@ What we use today:
   use the right nozzle).
 - **Nozzle codes.** `DevNozzleSystem.cpp`: `HS01` is H = nozzle, S = standard flow, 01 =
   hardened steel.
-- **HMS texts.** Read from the installed app's `hms/hms_en_*.json`.
+- **HMS texts.** `HMS.cpp`: the per-model list at `e.bambulab.com/query.php?lang=en&d=<dev>`
+  (asked with the version held, once a day) and the page for a code at `index.php?e=<code>`.
+  only3d downloads the list for a connected printer's model and reads the installed app's
+  `hms/hms_en_*.json` (`only3d-bambu/src/hms.rs`). The lists are cached, not copied in.
 - **The CLI as an oracle.** `export_bambu_project {slice: true}` slices the same plate in
   Bambu Studio; comparing it with ours found both nozzle bugs.
 
