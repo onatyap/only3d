@@ -536,18 +536,40 @@ fn read_limit(tool: &str, args: &Value) -> Option<Duration> {
 /// Client side of the live socket.
 pub struct LiveClient {
     stream: UnixStream,
-    reader: BufReader<UnixStream>,
+    /// The window's lines, read on a thread of their own; `None` when the connection ended.
+    /// Waiting on this, not on the socket, is what lets a call look around while it waits:
+    /// read timeouts aren't dependable on Windows' Unix sockets.
+    lines: std::sync::mpsc::Receiver<Option<String>>,
     next_id: u64,
     /// Shown to the user in approval requests (e.g. the MCP client's name).
     pub client: Option<String>,
 }
 
+impl Drop for LiveClient {
+    fn drop(&mut self) {
+        // ends the reading thread, and tells the window we are gone
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 impl LiveClient {
     pub fn connect(path: &Path) -> Option<LiveClient> {
         let stream = UnixStream::connect(path).ok()?;
-        stream.set_read_timeout(Some(Duration::from_secs(600))).ok()?;
         let reader = BufReader::new(stream.try_clone().ok()?);
-        Some(LiveClient { stream, reader, next_id: 1, client: None })
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("only3d-live-client".into())
+            .spawn(move || {
+                for line in reader.lines() {
+                    let Ok(line) = line else { break };
+                    if tx.send(Some(line)).is_err() {
+                        return;
+                    }
+                }
+                let _ = tx.send(None);
+            })
+            .ok()?;
+        Some(LiveClient { stream, lines, next_id: 1, client: None })
     }
 
     pub fn call(&mut self, tool: &str, args: Value, actor: Actor) -> Result<ToolOutput, ToolError> {
@@ -560,43 +582,43 @@ impl LiveClient {
     /// `approval_withdrawn`. An approval the user had already given still counts, and the answer
     /// then says what was done.
     pub fn call_watched(&mut self, tool: &str, args: Value, actor: Actor, mut abandoned: Option<&mut dyn FnMut() -> Option<String>>) -> Result<ToolOutput, ToolError> {
-        let gone = |e: String| ToolError::new("live_disconnected", e, "the only3d window was closed");
+        use std::sync::mpsc::RecvTimeoutError;
+        let gone = |e: &str| ToolError::new("live_disconnected", e, "the only3d window was closed");
         let id = self.next_id;
         self.next_id += 1;
         // a call the user approves waits for the window's answer, never giving up before it (an
         // answer given up on was reported as "nothing was done"); a wait waits as long as it asks
-        let limit = read_limit(tool, &args);
-        let deadline = limit.map(|d| Instant::now() + d);
-        self.stream.set_read_timeout(if abandoned.is_some() { Some(WATCH_EVERY) } else { limit }).ok();
+        let deadline = read_limit(tool, &args).map(|d| Instant::now() + d);
         let req = json!({"id": id, "tool": tool, "args": args, "actor": actor, "client": self.client});
-        writeln!(self.stream, "{req}").map_err(|e| gone(e.to_string()))?;
-        let mut line: Vec<u8> = Vec::new();
+        writeln!(self.stream, "{req}").map_err(|e| gone(&e.to_string()))?;
         loop {
-            // read_until keeps what it has read when a read times out, so a long answer that
-            // arrives in pieces is put together over several rounds
-            match self.reader.read_until(b'\n', &mut line) {
-                Ok(_) if line.ends_with(b"\n") => {
-                    let v: Value = serde_json::from_slice(&line).map_err(|e| ToolError::new("live_protocol", e.to_string(), ""))?;
+            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let wait = match (&abandoned, left) {
+                (Some(_), Some(l)) => l.min(WATCH_EVERY),
+                (Some(_), None) => WATCH_EVERY,
+                (None, Some(l)) => l,
+                // no limit: wake now and then only to go on waiting
+                (None, None) => Duration::from_secs(3600),
+            };
+            match self.lines.recv_timeout(wait) {
+                Ok(Some(line)) => {
+                    let v: Value = serde_json::from_str(&line).map_err(|e| ToolError::new("live_protocol", e.to_string(), ""))?;
                     // only the answer to this call: a line left over from an earlier one is skipped
                     if v.get("id") == Some(&json!(id)) {
                         return json_to_output(&v);
                     }
-                    line.clear();
                 }
-                Ok(_) => return Err(gone("connection closed".into())),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                    if abandoned.is_none() || deadline.is_some_and(|d| Instant::now() >= d) {
-                        return Err(gone(e.to_string()));
+                Ok(None) | Err(RecvTimeoutError::Disconnected) => return Err(gone("connection closed")),
+                Err(RecvTimeoutError::Timeout) => {
+                    if left.is_some_and(|l| l.is_zero()) {
+                        return Err(gone("the window didn't answer in time"));
                     }
                     if let Some(reason) = abandoned.as_mut().and_then(|f| f()) {
                         // said once; the answer still comes on this connection
                         abandoned = None;
-                        self.stream.set_read_timeout(limit).ok();
-                        writeln!(self.stream, "{}", json!({"withdraw": id, "reason": reason})).map_err(|e| gone(e.to_string()))?;
+                        writeln!(self.stream, "{}", json!({"withdraw": id, "reason": reason})).map_err(|e| gone(&e.to_string()))?;
                     }
                 }
-                Err(e) => return Err(gone(e.to_string())),
             }
         }
     }
