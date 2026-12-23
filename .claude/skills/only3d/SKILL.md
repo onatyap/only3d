@@ -180,6 +180,10 @@ Edits are undoable (`undo`). Every error has a `code` and a `hint`; follow the h
   nobody answered in 15 minutes and nothing was done: tell the user, and call again only if
   they still want it. `approval_required` means there is no only3d window to ask in, so ask
   the user to open one (`only3d`).
+- A request you no longer want (the user changed the plan while its dialog was up) is taken
+  back, never left for them to deny: cancelling the call withdraws it, and so does `approvals`
+  with `action: "withdraw"` (`approvals` alone lists what is waiting; with several, pass the
+  `id`). The dialog closes and the call ends with `approval_withdrawn`: nothing was done.
 - A start whose answer you didn't get (`approval_interrupted`, a closed connection) may have
   gone through: check `printer_status` before anything else, never call `print` again for it.
   `already_started` means the plate is printing or was sent minutes ago; follow that print.

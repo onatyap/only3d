@@ -137,6 +137,7 @@ impl Registry {
         register_builtin(&mut r);
         crate::printer::register(&mut r);
         crate::spools::register(&mut r);
+        crate::approval::register(&mut r);
         crate::presets::register(&mut r);
         crate::workspace::register(&mut r);
         crate::fit::register(&mut r);

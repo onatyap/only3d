@@ -140,6 +140,8 @@ pub struct Studio {
     pub last_start: Option<printer::Started>,
     /// `describe` has passed on the news of a newer only3d in this session.
     pub update_told: bool,
+    /// Agent requests waiting for the user's answer, so they can be listed and withdrawn.
+    pub approvals: approval::Board,
     evaluated: Option<(u64, Arc<Vec<EvaluatedObject>>)>,
     /// The active plate's share of `evaluated`, keyed by (revision, plate).
     evaluated_plate: Option<(u64, u32, Arc<Vec<EvaluatedObject>>)>,
@@ -184,6 +186,7 @@ impl Studio {
             printer: None,
             last_start: None,
             update_told: false,
+            approvals: approval::Board::default(),
             evaluated: None,
             evaluated_plate: None,
             fit_cache: None,
