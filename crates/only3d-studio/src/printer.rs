@@ -604,7 +604,7 @@ fn t_add(s: &mut Studio, i: AddPrinterIn) -> Result<ToolOutput, ToolError> {
 fn add_host(s: &mut Studio, i: AddPrinterIn, kind: &str) -> Result<ToolOutput, ToolError> {
     use crate::hostprint::{HostKind, HostPrinter};
     if i.host.trim().is_empty() {
-        return Err(ToolError::new("missing_field", "this printer needs its URL (host)", "like http://192.168.1.30:7125"));
+        return Err(ToolError::new("missing_field", "this printer needs its URL (host)", "like http://192.168.1.42:7125"));
     }
     let k = HostKind::parse(kind).ok_or_else(|| ToolError::new("bad_kind", format!("unknown printer kind '{kind}'"), "bambu, moonraker (Klipper), octoprint or prusalink"))?;
     let Some(machine) = i.machine.clone() else {
