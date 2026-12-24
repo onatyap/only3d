@@ -69,3 +69,72 @@ pub fn read_to_end_lenient(r: &mut impl Read) -> io::Result<Vec<u8>> {
         }
     }
 }
+
+/// A SOCKS5 proxy (no sign-in) that takes every CONNECT to 127.0.0.1 on the asked port, as a
+/// jump host on the printer's network would. `targets` lists what was asked for.
+pub struct FakeSocks {
+    pub addr: std::net::SocketAddr,
+    pub targets: Arc<std::sync::Mutex<Vec<(String, u16)>>>,
+}
+
+impl FakeSocks {
+    pub fn start() -> FakeSocks {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = targets.clone();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut c) = sock else { break };
+                let seen = seen.clone();
+                std::thread::spawn(move || -> io::Result<()> {
+                    let mut b = [0u8; 2];
+                    c.read_exact(&mut b)?;
+                    let mut methods = vec![0u8; b[1] as usize];
+                    c.read_exact(&mut methods)?;
+                    c.write_all(&[5, 0])?;
+                    let mut h = [0u8; 4];
+                    c.read_exact(&mut h)?;
+                    let host = match h[3] {
+                        1 => {
+                            let mut a = [0u8; 4];
+                            c.read_exact(&mut a)?;
+                            std::net::Ipv4Addr::from(a).to_string()
+                        }
+                        _ => {
+                            let mut n = [0u8; 1];
+                            c.read_exact(&mut n)?;
+                            let mut name = vec![0u8; n[0] as usize];
+                            c.read_exact(&mut name)?;
+                            String::from_utf8_lossy(&name).into_owned()
+                        }
+                    };
+                    let mut p = [0u8; 2];
+                    c.read_exact(&mut p)?;
+                    let port = u16::from_be_bytes(p);
+                    seen.lock().unwrap().push((host, port));
+                    let Ok(t) = TcpStream::connect(("127.0.0.1", port)) else {
+                        return c.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
+                    };
+                    c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+                    let (mut c2, mut t2) = (c.try_clone()?, t.try_clone()?);
+                    std::thread::spawn(move || {
+                        let _ = io::copy(&mut c2, &mut t2);
+                        let _ = t2.shutdown(std::net::Shutdown::Write);
+                    });
+                    let (mut t, mut c) = (t, c);
+                    let _ = io::copy(&mut t, &mut c);
+                    let _ = c.shutdown(std::net::Shutdown::Write);
+                    Ok(())
+                });
+            }
+        });
+        FakeSocks { addr, targets }
+    }
+
+    pub fn via(&self) -> String {
+        format!("socks5://{}", self.addr)
+    }
+}

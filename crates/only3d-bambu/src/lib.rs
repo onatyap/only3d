@@ -9,6 +9,8 @@
 //!   a background I/O thread, keep-alive, auto-reconnect, a deep-merged state
 //!   cache ([`PrinterClient::raw_state`]), a typed [`PrinterStatus`] and an
 //!   event stream ([`PrinterClient::subscribe`]).
+//! * [`route`]: every connection goes straight to the printer or, away from its network,
+//!   through its remote route ([`PrinterConfig::via`], a SOCKS5 proxy).
 //! * [`Command`] — typed commands plus a raw JSON escape hatch.
 //! * [`upload_file`] / [`list_files`] / [`FtpsClient`] — implicit FTPS
 //!   (port 990) with the TLS session reuse vsftpd demands.
@@ -53,6 +55,7 @@ pub mod ftps;
 pub mod models;
 pub mod mqtt;
 pub mod print;
+pub mod route;
 pub mod status;
 pub mod tls;
 
@@ -63,6 +66,7 @@ pub use discovery::{cert_fingerprint, discover, discover_detailed, nearby_subnet
 pub use error::{Error, Result};
 pub use ftps::{list_files, list_files_with, parse_pasv, upload_file, upload_file_with, FtpOptions, FtpsClient, RemoteFile, UploadResult, UploadSource};
 pub use models::{lookup as lookup_model, model_name, ModelInfo};
+pub use route::{Proxy, Route};
 pub use print::{start_print, start_print_with, StartPrintAck};
 pub use status::{
     deep_merge, minutes_text, stage_name, AirDuct, AirPart, AmsDrying, AmsState, AmsTray, AmsUnit, FanStatus, GcodeState, HmsError, LightStatus, NozzleStatus, PrintError,

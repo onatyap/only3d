@@ -90,8 +90,10 @@ fn an_agent_can_model_check_slice_and_look() {
     // describing its lists in words; views and cutaways stay in `render`. 60.5k: AMS drying, as
     // `printer_ams` actions (`dry`, `stop_drying`) rather than a tool of its own (~340 chars).
     // 61.5k: `update` (a newer only3d, and installing it) and `printer_lan_mode` (the steps that
-    // let a Bambu printer take only3d's prints, per model), kept to ~1k between them.
-    assert!(size < 61_500, "tools/list grew to {size} chars (~{} tokens)", size / 4);
+    // let a Bambu printer take only3d's prints, per model), kept to ~1k between them. 62k: a
+    // printer's remote route, as fields of `printer_add` (`via`) and `printer_status` (`reach`)
+    // rather than tools of their own (~270 chars).
+    assert!(size < 62_000, "tools/list grew to {size} chars (~{} tokens)", size / 4);
     let find = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap_or_else(|| panic!("tool {n}"));
     assert_eq!(find("describe")["annotations"]["readOnlyHint"], true);
     assert!(find("add_object")["inputSchema"]["$defs"].get("Node").is_some());

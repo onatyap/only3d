@@ -79,3 +79,34 @@ fn a_printer_can_move_to_a_new_address() {
     assert!(!ok && out.contains("missing_field"), "{out}");
     let _ = std::fs::remove_dir_all(home);
 }
+
+/// A saved printer gets a remote route (for when this computer is away from its network) with
+/// only its name, keeps it when its address changes, and loses it with "none".
+#[test]
+fn a_printer_gets_a_remote_route() {
+    let home = std::env::temp_dir().join(format!("o3d-cli-via-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let (ok, out) = run(&home, "printer_add", r#"{"name": "h2d", "host": "127.0.0.1", "serial": "0948AB0C1200123", "access_code": "12345678"}"#);
+    assert!(ok, "{out}");
+    let (ok, out) = run(&home, "printer_add", r#"{"name": "h2d", "via": "127.0.0.1:1055"}"#);
+    assert!(!ok && out.contains("invalid_via") && out.contains("socks5://"), "{out}");
+    // a proxy that isn't running: the route is saved, and printer_status with reach says neither way answers
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let (ok, out) = run(&home, "printer_add", &format!(r#"{{"name": "h2d", "via": "socks5://me:s3cret@{dead}"}}"#));
+    assert!(ok && out.contains(&format!("reached through socks5://me:********@{dead}")) && !out.contains("s3cret"), "{out}");
+    let book = home.join("printers.json");
+    let read = || -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(&book).unwrap()).unwrap() };
+    let p = &read()["printers"][0];
+    assert_eq!((p["host"].as_str(), p["access_code"].as_str()), (Some("127.0.0.1"), Some("12345678")), "address and code are kept");
+    let (ok, out) = run(&home, "printer_list", "{}");
+    assert!(ok && out.contains("remote route socks5://me:********@") && !out.contains("s3cret"), "{out}");
+    let (ok, out) = run(&home, "printer_status", r#"{"reach": true}"#);
+    assert!(ok && out.contains("doesn't answer, directly or through its remote route") && out.contains("8883 status and control (MQTT): direct: no answer, remote route: no answer"), "{out}");
+    let (ok, out) = run(&home, "printer_add", r#"{"name": "h2d", "host": "127.0.0.2"}"#);
+    assert!(ok, "{out}");
+    assert!(read()["printers"][0]["via"].as_str().is_some_and(|v| v.contains("s3cret")), "a new address keeps the route");
+    let (ok, out) = run(&home, "printer_add", r#"{"name": "h2d", "via": "none"}"#);
+    assert!(ok && out.contains("remote route is removed"), "{out}");
+    assert!(read()["printers"][0].get("via").is_none());
+    let _ = std::fs::remove_dir_all(home);
+}

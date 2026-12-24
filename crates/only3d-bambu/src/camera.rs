@@ -11,9 +11,11 @@ use std::time::{Duration, Instant};
 
 use crate::config::PrinterConfig;
 use crate::error::{Error, Result};
-use crate::tls::{client_config, server_name, tcp_connect, TlsStream};
+use crate::tls::{client_config, server_name, TlsStream};
 
 pub const CAMERA_PORT: u16 = 6000;
+/// The RTSPS live view of the X1 and H2 series ("LAN Only Liveview").
+pub const RTSPS_PORT: u16 = 322;
 
 fn auth_packet(access_code: &str) -> Vec<u8> {
     let mut p = Vec::with_capacity(80);
@@ -53,8 +55,8 @@ fn read_exact_deadline(s: &mut TlsStream, buf: &mut [u8], deadline: Instant) -> 
 pub fn snapshot(cfg: &PrinterConfig, timeout: Duration) -> Result<Vec<u8>> {
     let deadline = Instant::now() + timeout;
     let tls = client_config(cfg.cert_sha256.as_deref())?;
-    let sock = tcp_connect(&cfg.host, CAMERA_PORT, timeout)?;
-    let mut s = TlsStream::handshake(sock, tls.config.clone(), server_name(&cfg.host)?, timeout, &tls.verifier)?;
+    let (sock, _) = crate::route::dial(cfg, CAMERA_PORT, timeout)?;
+    let mut s = TlsStream::handshake(sock, tls.config.clone(), server_name(cfg.host_trimmed())?, timeout, &tls.verifier)?;
     s.set_write_timeout(Some(timeout))?;
     s.write_all(&auth_packet(&cfg.access_code))?;
     s.flush()?;

@@ -315,7 +315,8 @@ on 15 Nov 2026:
 Printer tools:
 
 * **Read:** `printer_status`, `printer_raw` (everything the printer reports), `printer_files`,
-  `printer_camera` (JPEG snapshot), `printer_wait`.
+  `printer_camera` (JPEG snapshot), `printer_wait`. `printer_status` with `reach: true` says which ports
+  answer, directly and through the remote route.
 * **Write:** `printer_set` (speed profile, light, bed and nozzle temperatures, fans),
   `printer_ams` (slot info, load and unload), `printer_file` (download, delete),
   `printer_control` (pause, resume, stop), `printer_skip_objects`, and `print`.
@@ -340,6 +341,9 @@ Setup:
 2. Run `only3d call printer_add '{"name":"h2d","host":"192.168.x.x","serial":"…","access_code":"…"}'`.
    The config is stored in `~/.only3d/printers.json` with mode 600. The TLS certificate is
    pinned on first connect.
+   To reach the printer when you're away from its network, see
+   [remote access](remote-access.md): a VPN that routes to it, or a remote route
+   (`printer_add` with `via`); `printer_status` with `reach: true` shows which of its ports answer.
 3. Use `printer_status` to see temperatures for both nozzles, the AMS trays and progress. Each
    AMS unit also reports its model, humidity, temperature and drying (filament, temperature,
    time left, or why it can't dry now), and what the AMS is doing (reading RFID, changing
