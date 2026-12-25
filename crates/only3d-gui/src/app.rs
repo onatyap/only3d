@@ -1604,6 +1604,10 @@ impl App {
                         // a video may be gone
                         self.timelapses.stale();
                     }
+                    if d.tool == "printer_alert" {
+                        // what the alerts offer may have changed (ignored for the next print)
+                        self.printer_alerts = None;
+                    }
                     self.toast(o.text.lines().next().unwrap_or("Done").to_string(), false);
                 }
                 Err(e) => self.toast(tool_error_text(&d.tool, &e), true),

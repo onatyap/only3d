@@ -229,6 +229,16 @@ An alert with `described: false` has no text from Bambu (its code list leaves so
 empty). Don't guess a meaning: pass on its severity and module, the `related` codes' texts as a
 hint only, and the `url` of Bambu's page, and ask the user what the printer's screen says.
 
+An alert with `hidden: true` is one Bambu lists with an empty text: the printer's screen and
+Bambu Studio show nothing for it, so don't send the user there to clear it. It doesn't stop a
+print; `print` lists it under `notices`. `0500_0600_0002_0014` means the live-view camera is
+down: printing still works, `printer_camera` fails with `camera_service_down` and the preflight
+has no plate photo (ask the user to check the plate), and a printer restart brings it back.
+
+A fatal or serious alert with no description at all stops `print`. If the printer's screen
+shows nothing to clear, `printer_alert {"action": "ignore_for_print"}` (optionally with `code`)
+asks the user to let the next print start despite it. It holds for one print, for an hour.
+
 Explain the alert, take a `printer_camera` photo, and propose the offered action. The user
 approves it.
 
