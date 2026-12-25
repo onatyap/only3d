@@ -673,6 +673,10 @@ pub struct PrinterStatus {
     pub hms: Vec<HmsError>,
     pub wifi_signal_dbm: Option<i32>,
     pub sdcard: Option<bool>,
+    /// `ipcam.rtsp_url`: the address of the RTSPS live view (X1 and H2 series), or `disable`
+    /// while the printer isn't serving it. Absent on printers without that stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtsp_url: Option<String>,
     /// `info.module[name=ota].sw_ver` from `get_version`.
     pub firmware_version: Option<String>,
     /// `info.module[name=ota].product_name`, e.g. "Bambu Lab H2D".
@@ -716,6 +720,7 @@ impl PrinterStatus {
             speed_percent: clamp_u32(int(print.get("spd_mag"))),
             wifi_signal_dbm: num(print.get("wifi_signal")).map(|f| f.round() as i32),
             sdcard: boolish(print.get("sdcard")),
+            rtsp_url: text(path(print, &["ipcam", "rtsp_url"])),
             ..Default::default()
         };
 
