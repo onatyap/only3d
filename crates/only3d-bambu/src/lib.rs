@@ -50,6 +50,7 @@ pub mod config;
 pub mod discovery;
 pub mod error;
 pub mod ftps;
+pub mod hms;
 pub mod models;
 pub mod mqtt;
 pub mod print;

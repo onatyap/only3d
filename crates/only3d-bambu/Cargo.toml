@@ -14,6 +14,7 @@ thiserror = { workspace = true }
 sha2 = { workspace = true }
 md-5 = { workspace = true }
 rustls = { workspace = true }
+ureq = { workspace = true }
 # Only used by discovery: std's UdpSocket cannot set SO_REUSEADDR/SO_REUSEPORT
 # before bind, and Bambu Studio (if running) already holds UDP 2021.
 socket2 = { version = "0.6", features = ["all"] }

@@ -225,6 +225,10 @@ offers for each. Typical examples:
 - spaghetti detected: resume or stop;
 - nozzle mismatch: resume (problem solved), or ignore and resume.
 
+An alert with `described: false` has no text from Bambu (its code list leaves some codes
+empty). Don't guess a meaning: pass on its severity and module, the `related` codes' texts as a
+hint only, and the `url` of Bambu's page, and ask the user what the printer's screen says.
+
 Explain the alert, take a `printer_camera` photo, and propose the offered action. The user
 approves it.
 

@@ -1458,6 +1458,7 @@ impl App {
             card(ui, p.error, &mut |ui| {
                 head(ui, p.error, "needs an answer", code);
                 ui.add(egui::Label::new(RichText::new(a.and_then(|a| a["text"].as_str()).unwrap_or("The printer stopped with this error.")).size(12.0).color(p.text)).wrap());
+                undescribed_ui(ui, a);
                 match a.map(|a| a["actions"].as_array()) {
                     Some(Some(acts)) if !acts.is_empty() => {
                         ui.horizontal_wrapped(|ui| {
@@ -1492,9 +1493,11 @@ impl App {
                 Some(m) => format!("{severity} · {m}"),
                 None => severity.to_string(),
             };
+            let a = find(code);
             card(ui, col, &mut |ui| {
                 head(ui, col, &what, code);
-                ui.add(egui::Label::new(RichText::new(find(code).and_then(|a| a["text"].as_str()).unwrap_or("No description for this code here.")).size(12.0).color(p.text)).wrap());
+                ui.add(egui::Label::new(RichText::new(a.and_then(|a| a["text"].as_str()).unwrap_or("No description for this code here.")).size(12.0).color(p.text)).wrap());
+                undescribed_ui(ui, a);
             });
         }
         if d.get("sdcard").and_then(Value::as_bool) == Some(false) {
@@ -1920,4 +1923,23 @@ fn activity_text(e: &only3d_studio::JournalEntry, who: &str) -> String {
     }
     t.push_str(&format!("\nrevision {}", e.revision));
     t
+}
+
+/// Under an alert Bambu's code list has no text for: what Bambu says of the codes next to it
+/// (the same part of the printer), and its page for the code.
+fn undescribed_ui(ui: &mut Ui, alert: Option<&Value>) {
+    let Some(a) = alert else { return };
+    let related: Vec<&Value> = a["related"].as_array().into_iter().flatten().collect();
+    if !related.is_empty() {
+        ui.add_space(2.0);
+        ui.label(muted("Codes next to it that Bambu describes:").size(11.5));
+        for r in related {
+            ui.add(egui::Label::new(muted(format!("{}  {}", r["code"].as_str().unwrap_or(""), r["text"].as_str().unwrap_or(""))).size(11.5)).wrap());
+        }
+    }
+    if let Some(url) = a["url"].as_str() {
+        if ui.link(RichText::new("Bambu's page for this code").size(11.5).color(pal().accent)).on_hover_text(url).clicked() {
+            crate::os::open(url);
+        }
+    }
 }
