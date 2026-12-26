@@ -244,6 +244,11 @@ approves it.
 
 ## H2D facts
 
+- A printer that doesn't answer (`unreachable`): the user may be away from its network.
+  `printer_status {"reach": true}` shows which ports answer. A VPN that routes to the printer's address needs
+  no change; otherwise `printer_add {"name": ..., "via": "socks5://host:port"}` gives it a
+  remote route through a SOCKS5 proxy at home (docs/remote-access.md). Never change the user's
+  network or VPN settings without asking.
 - `printer_status` has an AMS section per unit: model (AMS 2 Pro...), humidity, temperature and
   `drying` (state, filament, °C, time left, or `blocked_by` reasons). A slot the AMS is reading
   shows "reading…". `ams_state.read_rfid_on_insert: false` means new Bambu spools aren't read

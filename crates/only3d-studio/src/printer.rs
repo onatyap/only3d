@@ -119,6 +119,17 @@ fn pick(book: &PrinterBook, name: Option<&str>) -> Result<PrinterConfig, ToolErr
     })
 }
 
+/// What to do when the printer doesn't answer because this computer is away from its network.
+fn away_hint(cfg: &PrinterConfig) -> String {
+    match cfg.via_text() {
+        Some(via) => format!("Away from its network, its remote route {via} didn't get there either: check that the proxy is running (printer_status {{\"name\": \"{}\", \"reach\": true}} shows which ports answer on which route).", cfg.name),
+        None => format!(
+            "If this computer is away from the printer's network, it needs a way in: a VPN that routes to the printer's address (a Tailscale subnet route, WireGuard, ZeroTier) needs no change here, or give it a SOCKS5 proxy on a machine at home with printer_add {{\"name\": \"{}\", \"via\": \"socks5://127.0.0.1:1055\"}}. printer_status {{\"reach\": true}} shows which ports answer; docs/remote-access.md has the steps.",
+            cfg.name
+        ),
+    }
+}
+
 /// Connect to a printer; when its saved address doesn't answer, look for it (F-27: it moved to
 /// another address and only3d lost it) by its serial or its pinned certificate, save the new
 /// address and connect there.
@@ -135,7 +146,7 @@ fn connect_or_relocate(s: &Studio, mut cfg: PrinterConfig) -> Result<(PrinterCon
     let Some(ip) = only3d_bambu::relocate(&cfg.serial, cfg.cert_sha256.as_deref(), &nets, Duration::from_secs(4)).map(|ip| ip.to_string()).filter(|ip| *ip != old) else {
         let mut t = bambu_err(err);
         let looked = nets.iter().map(|n| format!("{n}/24")).collect::<Vec<_>>().join(", ");
-        t.hint = format!("{} It isn't announcing itself, and no device in {looked} has its certificate. If it moved to another network, printer_add {{\"name\": \"{}\", \"host\": \"<new IP>\"}} changes only the address.", t.hint, cfg.name);
+        t.hint = format!("{} It isn't announcing itself, and no device in {looked} has its certificate. If it moved to another network, printer_add {{\"name\": \"{}\", \"host\": \"<new IP>\"}} changes only the address. {}", t.hint, cfg.name, away_hint(&cfg));
         return Err(t);
     };
     cfg.host = ip.clone();
@@ -628,7 +639,12 @@ pub struct AddPrinterIn {
     /// Your name for it, e.g. "h2d".
     pub name: String,
     /// IP on the LAN; another maker's: its URL (http://ip:port).
+    #[serde(default)]
     pub host: String,
+    /// Bambu, away from its network: a SOCKS5 proxy that reaches it (socks5://host:port), used
+    /// when the address doesn't answer. "none" removes it. A VPN routing to it needs none.
+    #[serde(default)]
+    pub via: Option<String>,
     #[serde(default)]
     pub serial: Option<String>,
     /// Bambu: 8-digit LAN access code from its screen. OctoPrint, PrusaLink: API key.
@@ -733,20 +749,36 @@ fn t_add(s: &mut Studio, i: AddPrinterIn) -> Result<ToolOutput, ToolError> {
     let saved = b.printers.iter().find(|p| p.name == i.name || i.serial.as_deref().is_some_and(|sn| p.serial == sn)).cloned();
     let serial = i.serial.clone().or_else(|| saved.as_ref().map(|p| p.serial.clone()));
     let code = i.access_code.clone().or_else(|| saved.as_ref().filter(|p| Some(&p.serial) == serial.as_ref()).map(|p| p.access_code.clone()));
+    let host = if i.host.trim().is_empty() { saved.as_ref().map(|p| p.host.clone()) } else { Some(i.host.trim().to_string()) };
+    let Some(host) = host else {
+        return Err(ToolError::new("missing_field", "a new printer needs its address (host)", "printer_discover finds it; it is also on the printer's screen (Settings → Network)"));
+    };
+    let old_via = saved.as_ref().and_then(|p| p.via.clone());
+    let via = match i.via.as_deref().map(str::trim) {
+        None => old_via.clone(),
+        Some(v) if v.is_empty() || v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("direct") => None,
+        Some(v) => Some(v.to_string()),
+    };
     let (Some(serial), Some(code)) = (serial, code) else {
         return Err(ToolError::new("missing_field", "a Bambu printer needs its serial and LAN access code", "printer_discover finds the serial; the access code is on the printer's screen (Settings → Network)"));
     };
     let mut c = match saved.filter(|p| p.serial == serial && p.access_code == code) {
         // the same printer at a new address keeps its pinned certificate and model
         Some(mut p) => {
-            p.host = i.host.clone();
+            p.host = host.clone();
             p.name = i.name.clone();
             p
         }
-        None => PrinterConfig::new(i.host.clone(), serial, code),
+        None => PrinterConfig::new(host.clone(), serial, code),
     };
     c.name = i.name.clone();
-    c.validate().map_err(bambu_err)?;
+    c.via = via;
+    c.validate().map_err(|e| match c.proxy() {
+        Err(_) => ToolError::new("invalid_via", e.to_string(), "via is a SOCKS5 proxy on a machine that can reach the printer, like socks5://127.0.0.1:1055 (\"none\" removes it); see docs/remote-access.md"),
+        Ok(_) => bambu_err(e),
+    })?;
+    let route = c.via_text();
+    let rerouted = c.via != old_via;
     let moved = b.printers.iter().find(|p| p.serial == c.serial && p.host != c.host).map(|p| p.host.clone());
     b.printers.retain(|p| p.name != c.name && p.serial != c.serial);
     b.printers.push(c);
@@ -755,16 +787,24 @@ fn t_add(s: &mut Studio, i: AddPrinterIn) -> Result<ToolOutput, ToolError> {
     }
     save_book(&b)?;
     // a live connection to the old address is dropped, so the next call uses the new one
-    if moved.is_some() {
+    if moved.is_some() || rerouted {
         s.printer = None;
     }
-    let what = moved.map(|old| format!("Moved printer '{}' from {old} to {}", i.name, i.host)).unwrap_or_else(|| format!("Saved printer '{}'", i.name));
-    Ok(ToolOutput::text(format!("{what} in {} (readable only by you). Next: printer_status.", book_path().display())))
+    let what = moved.map(|old| format!("Moved printer '{}' from {old} to {host}", i.name)).unwrap_or_else(|| format!("Saved printer '{}'", i.name));
+    let remote = match (&route, rerouted) {
+        (Some(via), _) => format!(" When {host} doesn't answer directly, it is reached through {via}."),
+        (None, true) => " Its remote route is removed.".to_string(),
+        (None, false) => String::new(),
+    };
+    Ok(ToolOutput::text(format!("{what} in {} (readable only by you).{remote} Next: printer_status.", book_path().display())))
 }
 
 /// `printer_add` for another maker's printer.
 fn add_host(s: &mut Studio, i: AddPrinterIn, kind: &str) -> Result<ToolOutput, ToolError> {
     use crate::hostprint::{HostKind, HostPrinter};
+    if i.host.trim().is_empty() {
+        return Err(ToolError::new("missing_field", "this printer needs its URL (host)", "like http://192.168.1.42:7125"));
+    }
     let k = HostKind::parse(kind).ok_or_else(|| ToolError::new("bad_kind", format!("unknown printer kind '{kind}'"), "bambu, moonraker (Klipper), octoprint or prusalink"))?;
     let Some(machine) = i.machine.clone() else {
         return Err(ToolError::new("missing_field", "say which printer it is (machine: its printer preset)", "list_presets {\"kind\": \"machine\", \"query\": \"<model>\"} finds it"));
@@ -793,11 +833,11 @@ fn t_list(_s: &mut Studio, _: crate::tools::Empty) -> Result<ToolOutput, ToolErr
     let mut lines: Vec<String> = b
         .printers
         .iter()
-        .map(|p| format!("- {}{}: {} serial {} {}", p.name, if b.default.as_deref() == Some(&p.name) { " (default)" } else { "" }, p.host, p.serial, if p.cert_sha256.is_some() { "cert pinned" } else { "cert not pinned yet" }))
+        .map(|p| format!("- {}{}: {} serial {} {}{}", p.name, if b.default.as_deref() == Some(&p.name) { " (default)" } else { "" }, p.host, p.serial, if p.cert_sha256.is_some() { "cert pinned" } else { "cert not pinned yet" }, p.via_text().map(|v| format!(", remote route {v}")).unwrap_or_default()))
         .collect();
     lines.extend(b.hosts.iter().map(|h| format!("- {}{}: {} on {}, {}", h.name, if b.default.as_deref() == Some(&h.name) { " (default)" } else { "" }, h.kind.label(), h.url, h.machine.as_deref().unwrap_or("printer preset not set"))));
     Ok(ToolOutput::text(if lines.is_empty() { "No printers configured. Use printer_discover then printer_add.".into() } else { lines.join("\n") })
-        .with_data(json!(b.printers.iter().map(|p| json!({"name": p.name, "host": p.host, "serial": p.serial, "pinned": p.cert_sha256.is_some()})).collect::<Vec<_>>())))
+        .with_data(json!(b.printers.iter().map(|p| json!({"name": p.name, "host": p.host, "serial": p.serial, "pinned": p.cert_sha256.is_some(), "via": p.via_text()})).collect::<Vec<_>>())))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -807,9 +847,15 @@ pub struct StatusIn {
     /// Key facts only (~0.5 KB, not ~8 KB): for polling.
     #[serde(default)]
     pub brief: bool,
+    /// Instead: which ports answer, directly and by the remote route.
+    #[serde(default)]
+    pub reach: bool,
 }
 
 fn t_status(s: &mut Studio, i: StatusIn) -> Result<ToolOutput, ToolError> {
+    if i.reach && pick_host(&load_book(), i.name.as_deref()).is_none() {
+        return reach(i.name.as_deref());
+    }
     if i.brief && pick_host(&load_book(), i.name.as_deref()).is_none() {
         let ps = session(s, i.name.as_deref())?;
         let (text, data) = brief_status(&ps.cfg.name, &ps.client.status());
@@ -1606,9 +1652,10 @@ fn camera_error(e: ToolError, hms: &[only3d_bambu::HmsError]) -> ToolError {
 /// a GUI can poll it from its own thread.
 pub fn camera_jpeg(name: Option<&str>, width: Option<u32>) -> Result<(String, Vec<u8>), ToolError> {
     let cfg = pick(&load_book(), name)?;
+    use only3d_bambu::camera::RTSPS_PORT;
     // 1) X1/H2D: RTSPS on 322 (needs "LAN Only Liveview" on the printer), one frame via ffmpeg
-    let rtsp_open = std::net::TcpStream::connect_timeout(&format!("{}:322", cfg.host).parse().map_err(|_| ToolError::new("bad_host", "printer host is not an IP", ""))?, Duration::from_secs(2)).is_ok();
-    let jpg = if rtsp_open {
+    let rtsp = only3d_bambu::route::dial(&cfg, RTSPS_PORT, Duration::from_secs(2)).ok().map(|(_, route)| route);
+    let jpg = if let Some(route) = rtsp {
         let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
         let on_path = || std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(exe)).find(|f| f.is_file()));
         let ffmpeg = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"].into_iter().map(PathBuf::from).find(|p| p.exists()).or_else(on_path).ok_or_else(|| ToolError::new("ffmpeg_missing", "the H2D camera is an RTSPS H.264 stream and decoding it needs ffmpeg", "brew install ffmpeg"))?;
@@ -1624,9 +1671,15 @@ pub fn camera_jpeg(name: Option<&str>, width: Option<u32>) -> Result<(String, Ve
                 Err(_) => return Err(ToolError::new("camera_busy", "another only3d process has been using the printer camera for 20 s", "try again in a moment")),
             }
         }
+        // ffmpeg can't use the remote route's proxy: it gets a port on this computer that does
+        let forward = match route {
+            only3d_bambu::Route::Proxy => Some(only3d_bambu::route::forward_local(&cfg, RTSPS_PORT, Duration::from_secs(10)).map_err(bambu_err)?),
+            only3d_bambu::Route::Direct => None,
+        };
+        let stream = forward.as_ref().map(|f| f.addr.to_string()).unwrap_or_else(|| only3d_bambu::route::host_port(&cfg.host, RTSPS_PORT));
         let mut child = only3d_model::proc::command(ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp", "-tls_verify", "0", "-timeout", "8000000", "-i"])
-            .arg(format!("rtsps://bblp:{}@{}:322/streaming/live/1", cfg.access_code, cfg.host))
+            .arg(format!("rtsps://bblp:{}@{stream}/streaming/live/1", cfg.access_code))
             .args(width.map(|w| vec!["-vf".to_string(), format!("scale={w}:-2")]).unwrap_or_default())
             .args(["-frames:v", "1", "-f", "image2", "-c:v", "mjpeg", "-q:v", "3", "pipe:1"])
             .stdin(std::process::Stdio::null())
@@ -1655,6 +1708,7 @@ pub fn camera_jpeg(name: Option<&str>, width: Option<u32>) -> Result<(String, Ve
             }
         };
         let (stdout, stderr) = reader.join().unwrap_or_default();
+        drop(forward);
         drop(lock);
         let Some(status) = status else {
             return Err(ToolError::new("camera_timeout", "the chamber camera sent no frame within 15 s", "check that the camera is on and LAN Only Liveview is enabled; the printer may be busy with another viewer (Bambu Studio, Handy)"));
@@ -1673,6 +1727,51 @@ pub fn camera_jpeg(name: Option<&str>, width: Option<u32>) -> Result<(String, Ve
         })?
     };
     Ok((cfg.name.clone(), jpg))
+}
+
+/// The printer's ports, with what each is for.
+const REACH_PORTS: [(u16, &str, &str); 4] =
+    [(8883, "status", "status and control (MQTT)"), (990, "files", "files and the print upload (FTPS)"), (only3d_bambu::camera::RTSPS_PORT, "camera_rtsps", "camera, X1 and H2 series (RTSPS)"), (only3d_bambu::camera::CAMERA_PORT, "camera_jpeg", "camera, P1 and A1 series")];
+
+/// Which of a printer's ports answer, straight at its address and through its remote route.
+/// `printer_status {reach: true}`.
+fn reach(name: Option<&str>) -> Result<ToolOutput, ToolError> {
+    use only3d_bambu::Route;
+    let cfg = pick(&load_book(), name)?;
+    let via = cfg.via_text();
+    let routes: &[Route] = if via.is_some() { &[Route::Direct, Route::Proxy] } else { &[Route::Direct] };
+    let wait = Duration::from_secs(3);
+    let answers: Vec<Vec<bool>> = std::thread::scope(|sc| {
+        let jobs: Vec<Vec<_>> = REACH_PORTS.iter().map(|(port, ..)| routes.iter().map(|r| sc.spawn(|| only3d_bambu::route::dial_route(&cfg, *r, *port, wait).is_ok())).collect()).collect();
+        jobs.into_iter().map(|row| row.into_iter().map(|j| j.join().unwrap_or(false)).collect()).collect()
+    });
+    let on = |route: usize, key: &str| REACH_PORTS.iter().zip(&answers).any(|((_, k, _), a)| *k == key && a.get(route).copied().unwrap_or(false));
+    // a route works when it carries status and the upload; the camera is told apart below
+    let works = |route: usize| on(route, "status") && on(route, "files");
+    let camera = |route: usize| on(route, "camera_rtsps") || on(route, "camera_jpeg");
+    let used = (0..routes.len()).find(|r| works(*r)).or_else(|| (0..routes.len()).find(|r| on(*r, "status")));
+    let yes_no = |b: bool| if b { "answers" } else { "no answer" };
+    let mut t = match (used, &via) {
+        (Some(0), _) if works(0) => format!("'{}' at {} answers directly{}.", cfg.name, cfg.host, if camera(0) { "" } else { ", except its camera" }),
+        (Some(1), Some(v)) if works(1) => format!("'{}' at {} doesn't answer directly; it is reached through its remote route {v}{}.", cfg.name, cfg.host, if camera(1) { "" } else { ", except its camera" }),
+        (Some(r), _) => format!("'{}' at {} answers only in part ({}): status works, prints can't be sent.", cfg.name, cfg.host, if r == 0 { "directly".to_string() } else { format!("through {}", via.clone().unwrap_or_default()) }),
+        (None, _) => format!("'{}' at {} doesn't answer{}.", cfg.name, cfg.host, via.as_ref().map(|v| format!(", directly or through its remote route {v}")).unwrap_or_default()),
+    };
+    for ((port, _, what), a) in REACH_PORTS.iter().zip(&answers) {
+        let cols: Vec<String> = routes.iter().zip(a).map(|(r, ok)| format!("{} {}", if *r == Route::Direct { "direct:" } else { "remote route:" }, yes_no(*ok))).collect();
+        t.push_str(&format!("\n- {port} {what}: {}", cols.join(", ")));
+    }
+    let full = used.is_some_and(works);
+    if !full {
+        t.push_str(&format!("\n{}", away_hint(&cfg)));
+        if used.is_some() {
+            t.push_str(" A single forwarded port carries status only: the upload opens more ports, so a print needs a routed VPN or the SOCKS5 route.");
+        }
+    } else if used.is_some_and(|r| !camera(r)) {
+        t.push_str("\nThe camera: on the X1 and H2 series, turn on \"LAN Only Liveview\" on the printer (Settings → Network).");
+    }
+    let data: Vec<Value> = REACH_PORTS.iter().zip(&answers).map(|((port, key, _), a)| json!({"port": port, "for": key, "direct": a[0], "via": a.get(1)})).collect();
+    Ok(ToolOutput::text(t).with_data(json!({"printer": cfg.name, "host": cfg.host, "via": via, "route": used.map(|r| routes[r].label()), "reachable": full, "ports": data})))
 }
 
 #[derive(Deserialize, JsonSchema)]

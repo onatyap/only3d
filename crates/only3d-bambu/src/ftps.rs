@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use crate::commands::validate_remote_name;
 use crate::config::PrinterConfig;
 use crate::error::{is_timeout, Error, Result};
-use crate::tls::{client_config, hex, map_tls_io_error, server_name, tcp_connect, TlsSetup, TlsStream};
+use crate::tls::{client_config, hex, map_tls_io_error, server_name, TlsSetup, TlsStream};
 
 /// FTPS tunables.
 #[derive(Debug, Clone)]
@@ -159,6 +159,9 @@ pub struct FtpsClient {
     tls: TlsSetup,
     server_name: ServerName<'static>,
     peer_ip: IpAddr,
+    /// The route the control connection took; data connections take the same one.
+    route: crate::route::Route,
+    cfg: PrinterConfig,
     opts: FtpOptions,
     last_data_resumed: Option<bool>,
 }
@@ -183,7 +186,7 @@ impl FtpsClient {
         let tls = client_config(cfg.cert_sha256.as_deref())?;
         let host = cfg.host_trimmed();
         let name = server_name(host)?;
-        let sock = tcp_connect(host, opts.port, opts.timeout)?;
+        let (sock, route) = crate::route::dial(cfg, opts.port, opts.timeout)?;
         let peer_ip = sock.peer_addr()?.ip();
         let ctrl = TlsStream::handshake(sock, tls.config.clone(), name.clone(), opts.timeout, &tls.verifier)?;
         ctrl.set_write_timeout(Some(opts.timeout))?;
@@ -192,6 +195,8 @@ impl FtpsClient {
             tls,
             server_name: name,
             peer_ip,
+            route,
+            cfg: cfg.clone(),
             opts,
             last_data_resumed: None,
         };
@@ -341,6 +346,13 @@ impl FtpsClient {
             return Err(self.reply_error("PASV", "", r));
         }
         let (_advertised, port) = parse_pasv(&r.text)?;
+        if self.route == crate::route::Route::Proxy {
+            // the control peer is the proxy here: the printer is dialled by its address, through it
+            let sock = crate::route::dial_route(&self.cfg, self.route, port, self.opts.timeout)?;
+            sock.set_read_timeout(Some(self.opts.transfer_timeout))?;
+            sock.set_write_timeout(Some(self.opts.transfer_timeout))?;
+            return Ok(sock);
+        }
         let addr = SocketAddr::new(self.peer_ip, port);
         let sock = TcpStream::connect_timeout(&addr, self.opts.timeout).map_err(|source| Error::Unreachable {
             host: self.peer_ip.to_string(),
