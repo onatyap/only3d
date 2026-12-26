@@ -11,6 +11,19 @@
   alert from the mainboard), what Bambu says of the nearest codes of the same part, and links
   Bambu's page for it. `printer_alert` returns these as `described`, `related` and `url`.
 
+- **Hidden printer alerts no longer block a print (F-56):** after a print, the H2D can raise
+  `0500_0600_0002_0014`, which means its live-view camera service is down. Bambu hides it (its
+  code list has the code with an empty text), so the printer's screen shows nothing to clear,
+  and only3d refused to print until the printer was power-cycled. Alerts Bambu hides are now
+  notices in the preflight. They say that Bambu hides them, and camera alerts name their camera:
+  "the live-view camera is down; printing still works; a printer restart brings the camera
+  back". While that alert is active, `printer_camera` returns `camera_service_down` with that
+  advice, and the preflight skips the plate photo and says so.
+- **Print despite an alert without a description:** a fatal or serious alert that Bambu's list
+  doesn't have still stops a print, and `printer_alert` now offers `ignore_for_print` for it
+  (a button on the alert in the Printer panel). An agent needs your approval; it holds for one
+  print, started within an hour. Alerts with a description are still cleared on the printer.
+
 ## 0.3.0 (2026-12-03)
 
 Gyroid infill and Arachne walls, updates in one step, printers that refuse only3d's commands

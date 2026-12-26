@@ -1453,6 +1453,7 @@ impl App {
             });
         };
         let mut answer: Option<(String, String)> = None;
+        let mut ignore: Option<String> = None;
         if let Some(code) = d.pointer("/print_error/id").and_then(Value::as_str) {
             let a = find(code);
             card(ui, p.error, &mut |ui| {
@@ -1498,12 +1499,30 @@ impl App {
                 head(ui, col, &what, code);
                 ui.add(egui::Label::new(RichText::new(a.and_then(|a| a["text"].as_str()).unwrap_or("No description for this code here.")).size(12.0).color(p.text)).wrap());
                 undescribed_ui(ui, a);
+                // an alert without a description that stops the next print: the user can
+                // print despite it (`printer_alert` ignore_for_print)
+                if a.is_some_and(|a| a["ignored_for_print"] == json!(true)) {
+                    ui.label(muted("Ignored for the next print.").size(11.5));
+                } else if let Some(x) = a.and_then(|a| a["actions"].as_array()).and_then(|acts| acts.iter().find(|x| x["action"] == json!("ignore_for_print"))) {
+                    ui.label(muted("This stops the next print. If the printer's screen shows nothing to clear:").size(11.5));
+                    if ui.button(format!("{}…", x["label"].as_str().unwrap_or("Print despite this alert"))).on_hover_text("printer_alert ignore_for_print").clicked() {
+                        ignore = Some(code.to_string());
+                    }
+                }
             });
         }
         if d.get("sdcard").and_then(Value::as_bool) == Some(false) {
             card(ui, p.warning, &mut |ui| {
                 ui.horizontal(|ui| theme::chip(ui, "no storage", p.warning, theme::soft(p.warning)));
                 ui.add(egui::Label::new(RichText::new("The printer has no removable storage, so it can't take a print over the network. Put a USB flash drive in the H2D's top port (a microSD card on X1, P1 and A1).").size(12.0).color(p.text)).wrap());
+            });
+        }
+        if let Some(code) = ignore {
+            self.dialog = Some(Dialog::Confirm {
+                title: "Print despite this alert?".into(),
+                body: format!("The next print starts with alert {code} still active on the printer. only3d has no description for it, so check the printer's screen first. This holds for one print."),
+                tool: "printer_alert".into(),
+                args: json!({ "action": "ignore_for_print", "code": code }),
             });
         }
         match answer {

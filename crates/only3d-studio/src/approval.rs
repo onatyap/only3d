@@ -72,6 +72,10 @@ pub fn gate(tool: &str, args: &Value) -> Option<String> {
             None if confirm => Some(format!("Change temperatures or fans during a running print{printer}")),
             None => None,
         },
+        "printer_alert" if s("action") == "ignore_for_print" => {
+            let code = args.get("code").and_then(Value::as_str).map(|c| format!(" {c}")).unwrap_or_else(|| "s without a description".into());
+            Some(format!("Start the next print despite the printer's alert{code}{printer}"))
+        }
         "printer_alert" if !matches!(s("action").as_str(), "" | "list") => Some(format!("Answer the printer's alert: {}{printer}", s("action"))),
         "printer_nozzle" => Some(format!("Switch to the {} nozzle{printer} (the toolhead moves)", s("side"))),
         // replacing the app itself is the user's call
@@ -296,6 +300,14 @@ mod tests {
         assert!(g(json!({"part_fan": 50})).is_none(), "fans on an idle printer are harmless");
         assert_eq!(g(json!({"part_fan": 50, "confirm": true})).as_deref(), Some("Change temperatures or fans during a running print"));
         assert_eq!(g(json!({"nozzle_temp": 0, "confirm": true})).as_deref(), Some("Change temperatures or fans during a running print"));
+    }
+
+    /// F-56: printing despite an alert is the user's call, and the request names the alert.
+    #[test]
+    fn ignoring_an_alert_for_a_print_asks_the_user() {
+        assert_eq!(gate("printer_alert", &json!({"action": "ignore_for_print", "code": "0500_0400_0002_0099", "name": "h2d"})).unwrap(), "Start the next print despite the printer's alert 0500_0400_0002_0099 on h2d");
+        assert_eq!(gate("printer_alert", &json!({"action": "ignore_for_print"})).unwrap(), "Start the next print despite the printer's alerts without a description");
+        assert!(gate("printer_alert", &json!({"action": "list"})).is_none() && gate("printer_alert", &json!({})).is_none());
     }
 
     #[test]
