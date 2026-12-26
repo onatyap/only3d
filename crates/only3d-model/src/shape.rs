@@ -218,10 +218,11 @@ pub enum Shape {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         segments: Option<u32>,
     },
-    /// Mesh from a file (stl, obj, 3mf, step, scad), relative to the project file.
+    /// Mesh from a file (stl, obj, 3mf, step, scad, or a generator script: py), relative to the
+    /// project file.
     Import {
         path: String,
-        /// .scad: variables to set, e.g. {"wall": 3}.
+        /// .scad or generator script: variables to set, e.g. {"wall": 3}.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         vars: BTreeMap<String, serde_json::Value>,
         /// 3MF object name (default: all, merged).
@@ -281,6 +282,8 @@ pub struct Evaluator {
     imports: HashMap<(PathBuf, String), (std::time::SystemTime, Arc<Vec<only3d_geom::io::ImportedObject>>)>,
     /// The customizer variables of .scad files.
     scad_vars: HashMap<PathBuf, (std::time::SystemTime, Arc<Vec<crate::scad::ScadVar>>)>,
+    /// Where generator scripts run, and which the user has added.
+    pub generators: crate::generator::Host,
     pub stats: EvalStats,
 }
 
@@ -294,7 +297,7 @@ pub struct EvalStats {
 
 impl Evaluator {
     pub fn new(base_dir: impl Into<PathBuf>) -> Self {
-        Self { base_dir: base_dir.into(), cache: HashMap::new(), placed: HashMap::new(), part_reports: HashMap::new(), fit_mm: 0.0, imports: HashMap::new(), scad_vars: HashMap::new(), stats: EvalStats::default() }
+        Self { base_dir: base_dir.into(), cache: HashMap::new(), placed: HashMap::new(), part_reports: HashMap::new(), fit_mm: 0.0, imports: HashMap::new(), scad_vars: HashMap::new(), generators: crate::generator::Host::from_env(), stats: EvalStats::default() }
     }
 
     pub fn clear_cache(&mut self) {
@@ -560,23 +563,34 @@ impl Evaluator {
         self.load_file_with(path, &BTreeMap::new(), &Params::new())
     }
 
-    /// Load a model file; a .scad file is rendered with these variables set (numbers may be
-    /// expressions over the project parameters).
+    /// Load a model file; a .scad file is rendered, and a generator script run, with these
+    /// variables set (numbers may be expressions over the project parameters).
     pub fn load_file_with(&mut self, path: &str, vars: &BTreeMap<String, serde_json::Value>, params: &Params) -> Result<Arc<Vec<only3d_geom::io::ImportedObject>>, ModelError> {
         let full = resolve_path(&self.base_dir, path);
         let meta = std::fs::metadata(&full).map_err(|e| ModelError::Import { path: full.display().to_string(), message: e.to_string() })?;
         let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
         let scad = crate::scad::is_scad(&full);
-        if !scad && !vars.is_empty() {
-            return Err(ModelError::Import { path: full.display().to_string(), message: "`vars` only apply to .scad files".into() });
+        let script = crate::generator::is_script(&full);
+        if !scad && !script && !vars.is_empty() {
+            return Err(ModelError::Import { path: full.display().to_string(), message: "`vars` only apply to .scad files and generator scripts".into() });
         }
-        let defines = if scad && !vars.is_empty() { self.scad_defines(path, vars, params)? } else { Vec::new() };
+        let defines = if scad && !vars.is_empty() {
+            self.scad_defines(path, vars, params)?
+        } else if script {
+            self.generator_values(path, vars, params)?
+        } else {
+            Vec::new()
+        };
         let key = (full.clone(), defines.iter().map(|(k, v)| format!("{k}={v};")).collect::<String>());
         let objs = match self.imports.get(&key) {
             Some((t, o)) if *t == mtime => o.clone(),
             _ => {
                 let objs = if scad {
                     vec![only3d_geom::io::ImportedObject::new("scad", crate::scad::render(&full, &defines)?)]
+                } else if script {
+                    let g = crate::generator::Generator::resolve(&full)?;
+                    let values = defines.iter().filter_map(|(k, v)| Some((k.clone(), serde_json::from_str(v).ok()?))).collect();
+                    self.generators.run(&g, &values)?
                 } else {
                     only3d_geom::io::load(&full).map_err(|e| ModelError::Import { path: full.display().to_string(), message: e.to_string() })?
                 };
@@ -591,7 +605,8 @@ impl Evaluator {
         Ok(objs)
     }
 
-    /// The customizer variables of a .scad file (cached by modification time).
+    /// The variables of a .scad file (its customizer variables) or of a generator script (its
+    /// manifest's parameters, else its top-level assignments), cached by modification time.
     pub fn scad_vars(&mut self, path: &str) -> Result<Arc<Vec<crate::scad::ScadVar>>, ModelError> {
         let full = resolve_path(&self.base_dir, path);
         let mtime = std::fs::metadata(&full).and_then(|m| m.modified()).map_err(|e| ModelError::Import { path: full.display().to_string(), message: e.to_string() })?;
@@ -600,9 +615,30 @@ impl Evaluator {
                 return Ok(v.clone());
             }
         }
-        let v = Arc::new(crate::scad::describe(&full)?);
+        let v = Arc::new(if crate::generator::is_script(&full) { self.generators.describe(&crate::generator::Generator::resolve(&full)?)? } else { crate::scad::describe(&full)? });
         self.scad_vars.insert(full, (mtime, v.clone()));
         Ok(v)
+    }
+
+    /// The values a generator script runs with, as JSON text by name: a string given for a
+    /// number is an expression over the parameters, and `null` (the script's own value) is left
+    /// out.
+    fn generator_values(&mut self, path: &str, vars: &BTreeMap<String, serde_json::Value>, params: &Params) -> Result<Vec<(String, String)>, ModelError> {
+        if vars.is_empty() {
+            return Ok(Vec::new());
+        }
+        let decl = self.scad_vars(path).ok();
+        vars.iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| {
+                let numeric = decl.as_ref().and_then(|d| d.iter().find(|x| &x.name == k)).is_some_and(|d| d.kind == "number");
+                let v = match v {
+                    serde_json::Value::String(s) if numeric => serde_json::json!(crate::expr::eval(s, params)?),
+                    other => other.clone(),
+                };
+                Ok((k.clone(), v.to_string()))
+            })
+            .collect()
     }
 
     /// `-D name=value` pairs for these variables: each value as the OpenSCAD literal for its

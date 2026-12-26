@@ -102,6 +102,9 @@ impl Mesh {
             }
         }
         self.positions = out;
+        // a sliver whose two corners merged is now a line: left in, its long edge would be
+        // shared by four triangles and a closed mesh would read as not watertight
+        self.indices.retain(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
         self.compact();
     }
 
@@ -366,5 +369,24 @@ impl Mesh {
         } else {
             (c / (4.0 * v)).as_vec3()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A closed mesh with a sliver thinner than the weld stays closed (OpenSCAD's exports have
+    /// such slivers).
+    #[test]
+    fn a_sliver_that_welds_to_a_line_leaves_the_mesh_closed() {
+        let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        // a tetrahedron whose edge a-b carries an extra point 2e-6 mm from a
+        let (a, a2, b, c, d) = (v(0.0, 0.0, 0.0), v(0.000002, 0.0, 0.0), v(10.0, 0.0, 0.0), v(0.0, 10.0, 0.0), v(0.0, 0.0, 10.0));
+        let tris = [[a, c, a2], [a2, c, b], [a, a2, d], [a2, b, d], [b, c, d], [a, d, c]];
+        let m = Mesh::from_soup(&tris);
+        assert_eq!((m.vertex_count(), m.triangle_count()), (4, 4));
+        let r = m.analyze();
+        assert!(r.watertight, "{r:?}");
     }
 }

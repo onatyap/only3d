@@ -35,6 +35,17 @@ fn gated_calls_need_a_person() {
     assert!(!ok && out.contains("not_batchable"), "{out}");
     let (ok, out) = run(&home, "printer_set", r#"{"nozzle_temp": 0}"#);
     assert!(!ok && !out.contains("approval_required"), "{out}");
+    // adding a generator (code that then runs here) needs a person; asking what it would add
+    // doesn't, and nothing is approved or fetched either way
+    let (ok, out) = run(&home, "generators", r#"{"action": "add", "tool": "vase", "confirm": true}"#);
+    assert!(!ok && out.contains("approval_required") && out.contains("Add the generator 'vase'"), "{out}");
+    let (ok, out) = run(&home, "generators", r#"{"action": "add", "tool": "vase"}"#);
+    assert!(ok && out.contains("Nothing was added"), "{out}");
+    let (ok, out) = run(&home, "generate", r#"{"tool": "vase"}"#);
+    assert!(!ok && out.contains("generator_not_added"), "{out}");
+    let (ok, out) = run(&home, "batch", r#"{"calls": [{"tool": "generators", "args": {"action": "add", "tool": "vase", "confirm": true}}]}"#);
+    assert!(!ok && out.contains("not_batchable"), "{out}");
+    assert!(!home.join("generators").join("approved.json").exists() && !home.join("generators").join("cache").exists());
     // positional arguments would reach the tool as its fields in order, past the gate, which
     // reads them by name: they are refused as input, directly and inside a batch. (A regression
     // here would show as no_printer: the test home has none.)

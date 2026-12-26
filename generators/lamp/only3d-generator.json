@@ -1,0 +1,32 @@
+{
+  "only3d_generator": 1,
+  "id": "lamp",
+  "name": "Table lamp",
+  "version": "1.0.0",
+  "description": "A table lamp in two prints: a base that holds a standard E27 or E14 lamp holder, and a shade that slips over it. For LED bulbs only: PLA softens near a hot bulb.",
+  "author": "only3d",
+  "license": "AGPL-3.0-or-later",
+  "homepage": "https://github.com/onatyap/only3d/tree/main/generators/lamp",
+  "run": {
+    "kind": "python",
+    "script": "lamp.py",
+    "python": "3.12",
+    "requires": ["build123d==0.14.0"],
+    "exclude_newer": "2026-12-05T00:00:00Z"
+  },
+  "params": [
+    {"name": "socket", "caption": "Lamp holder thread: E27 needs a 40 mm hole, E14 a 28.5 mm one", "group": "Lamp holder", "type": "choice", "default": "E27", "options": ["E27", "E14"]},
+    {"name": "cable", "caption": "Cable diameter (mm): sets the cable slot in the base", "group": "Lamp holder", "type": "number", "default": 7, "min": 3, "max": 12, "step": 0.5},
+    {"name": "base_diameter", "caption": "Base diameter (mm)", "group": "Base", "type": "number", "default": 110, "min": 60, "max": 240},
+    {"name": "base_height", "caption": "Base height (mm)", "group": "Base", "type": "number", "default": 32, "min": 20, "max": 120},
+    {"name": "shade_height", "caption": "Shade height (mm)", "group": "Shade", "type": "number", "default": 170, "min": 60, "max": 320},
+    {"name": "shade_belly", "caption": "Diameter at the widest point (mm)", "group": "Shade", "type": "number", "default": 150, "min": 60, "max": 320},
+    {"name": "shade_top", "caption": "Diameter of the opening at the top (mm)", "group": "Shade", "type": "number", "default": 80, "min": 30, "max": 320},
+    {"name": "shade_wall", "caption": "Shade wall (mm): 0.8 glows with a white filament, thicker hides the bulb", "group": "Shade", "type": "number", "default": 0.8, "min": 0.4, "max": 3, "step": 0.1},
+    {"name": "fit", "caption": "Gap between base and shade (mm)", "group": "Fit", "type": "number", "default": 0.25, "min": 0, "max": 0.8, "step": 0.05}
+  ],
+  "outputs": [
+    {"name": "base", "description": "Holds the lamp holder; the cable leaves through the slot in its rim. Comes upside down, as it prints without supports: turn it over to use it."},
+    {"name": "shade", "description": "Slips over the base's collar. Placed beside the base for printing."}
+  ]
+}
