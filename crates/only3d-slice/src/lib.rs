@@ -15,6 +15,7 @@ pub mod planner;
 pub mod poly;
 pub mod settings;
 pub mod slicer;
+pub mod travel;
 pub mod tree;
 
 use std::sync::Arc;
@@ -99,6 +100,8 @@ pub struct SliceResult {
     pub gcode: String,
     pub stats: PrintStats,
     pub warnings: Vec<String>,
+    /// Travel between the paths of each part, and how much of it is over open air.
+    pub travel: travel::TravelStats,
     pub timings: Timings,
     pub job: JobInfo,
 }
@@ -272,6 +275,19 @@ pub fn slice(job: &SliceJob, hooks: &dyn MachineHooks) -> Result<SliceResult, Sl
     } else {
         used_filaments.push(0);
     }
+    // travels, now that the paths are in their final order
+    let material = |l: usize| -> poly::Region {
+        let mut it = regions.iter().map(|r| &r[l]).filter(|r| !r.is_empty());
+        match (it.next(), it.next()) {
+            (None, _) => Vec::new(),
+            (Some(a), None) => a.clone(),
+            (Some(a), Some(b)) => it.fold(poly::union(a, b), |acc, r| poly::union(&acc, r)),
+        }
+    };
+    let travel = travel::route(&mut layers, &material, g);
+    if let Some(w) = travel_warning(&travel, g) {
+        warnings.push(w);
+    }
     let plan_ms = t1.elapsed().as_secs_f64() * 1e3;
     // geometry thinner than a line: one warning per object, or one for many
     let mut thin: Vec<(String, usize)> = Vec::new();
@@ -332,7 +348,25 @@ pub fn slice(job: &SliceJob, hooks: &dyn MachineHooks) -> Result<SliceResult, Sl
     };
     let (gcode, stats) = gcode::emit(&layers, &info, hooks).map_err(SliceError::Gcode)?;
     let gcode_ms = t2.elapsed().as_secs_f64() * 1e3;
-    Ok(SliceResult { stack, layers, gcode, stats, warnings, timings: Timings { slice_ms, plan_ms, gcode_ms }, job: info })
+    Ok(SliceResult { stack, layers, gcode, stats, warnings, travel, timings: Timings { slice_ms, plan_ms, gcode_ms }, job: info })
+}
+
+/// A warning when much of the travel inside the parts is over open air: every such move can leave
+/// a string (PETG and TPU most of all), and a hollow part ends up with a web inside.
+fn travel_warning(t: &travel::TravelStats, s: &SliceSettings) -> Option<String> {
+    let share = if t.total_mm > 0.0 { t.air_mm / t.total_mm } else { 0.0 };
+    if share < 0.5 || t.air_mm < 10_000.0 {
+        return None;
+    }
+    let what = format!("{:.0}% of the travel inside the parts ({:.0} m, {} moves) crosses open air, which leaves strings across hollows (PETG and TPU most of all)", share * 100.0, t.air_mm / 1000.0, t.air_moves);
+    // most of it is across holes and notches, where a detour along the wall exists
+    Some(if t.avoidable_mm < 0.5 * t.air_mm {
+        format!("{what}; the gaps are between separate islands, so the nozzle has to cross them")
+    } else if s.avoid_crossing_walls {
+        format!("{what}; the detours around them are longer than max_travel_detour ({} mm): raise it, or set it to 0 for no limit", s.max_travel_detour)
+    } else {
+        format!("{what}; set avoid_crossing_walls: true to travel along the walls instead")
+    })
 }
 
 /// Hash of a mesh's shape independent of its XY position (positions relative to the bbox min,

@@ -32,6 +32,11 @@ pub struct PrinterConfig {
     /// observed fingerprint so the caller can save it here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_sha256: Option<String>,
+    /// Remote route, for when `host` can't be reached directly (away from its network): a
+    /// SOCKS5 proxy on a machine that can reach the printer, `socks5://[user:password@]host:port`.
+    /// The printer's own address is tried first. See [`crate::route`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 impl fmt::Debug for PrinterConfig {
@@ -43,6 +48,7 @@ impl fmt::Debug for PrinterConfig {
             .field("access_code", &"<redacted>")
             .field("model", &self.model)
             .field("cert_sha256", &self.cert_sha256)
+            .field("via", &self.via_text())
             .finish()
     }
 }
@@ -62,6 +68,20 @@ impl PrinterConfig {
             access_code: access_code.into(),
             model: None,
             cert_sha256: None,
+            via: None,
+        }
+    }
+
+    /// The remote route's proxy, if one is set.
+    pub fn proxy(&self) -> Result<Option<crate::route::Proxy>> {
+        self.via.as_deref().filter(|v| !v.trim().is_empty()).map(crate::route::Proxy::parse).transpose()
+    }
+
+    /// The remote route as text, without its password.
+    pub fn via_text(&self) -> Option<String> {
+        match self.proxy() {
+            Ok(p) => p.map(|p| p.to_string()),
+            Err(_) => Some("<invalid>".into()),
         }
     }
 
@@ -99,6 +119,7 @@ impl PrinterConfig {
                 ));
             }
         }
+        self.proxy()?;
         Ok(())
     }
 
@@ -151,6 +172,16 @@ mod tests {
         cfg.validate().unwrap();
         cfg.serial = "abc/#".into();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn a_remote_route_is_checked_and_its_password_hidden() {
+        let mut cfg = PrinterConfig::new("192.168.1.20", "0948AB123456789", "12345678");
+        cfg.via = Some("socks5://me:hunter2@127.0.0.1:1055".into());
+        cfg.validate().unwrap();
+        assert!(!format!("{cfg:?}").contains("hunter2"));
+        cfg.via = Some("127.0.0.1:1055".into());
+        assert_eq!(cfg.validate().unwrap_err().code(), "invalid_config");
     }
 
     #[test]

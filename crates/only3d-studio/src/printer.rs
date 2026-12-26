@@ -119,6 +119,17 @@ fn pick(book: &PrinterBook, name: Option<&str>) -> Result<PrinterConfig, ToolErr
     })
 }
 
+/// What to do when the printer doesn't answer because this computer is away from its network.
+fn away_hint(cfg: &PrinterConfig) -> String {
+    match cfg.via_text() {
+        Some(via) => format!("Away from its network, its remote route {via} didn't get there either: check that the proxy is running (printer_status {{\"name\": \"{}\", \"reach\": true}} shows which ports answer on which route).", cfg.name),
+        None => format!(
+            "If this computer is away from the printer's network, it needs a way in: a VPN that routes to the printer's address (a Tailscale subnet route, WireGuard, ZeroTier) needs no change here, or give it a SOCKS5 proxy on a machine at home with printer_add {{\"name\": \"{}\", \"via\": \"socks5://127.0.0.1:1055\"}}. printer_status {{\"reach\": true}} shows which ports answer; docs/remote-access.md has the steps.",
+            cfg.name
+        ),
+    }
+}
+
 /// Connect to a printer; when its saved address doesn't answer, look for it (F-27: it moved to
 /// another address and only3d lost it) by its serial or its pinned certificate, save the new
 /// address and connect there.
@@ -135,7 +146,7 @@ fn connect_or_relocate(s: &Studio, mut cfg: PrinterConfig) -> Result<(PrinterCon
     let Some(ip) = only3d_bambu::relocate(&cfg.serial, cfg.cert_sha256.as_deref(), &nets, Duration::from_secs(4)).map(|ip| ip.to_string()).filter(|ip| *ip != old) else {
         let mut t = bambu_err(err);
         let looked = nets.iter().map(|n| format!("{n}/24")).collect::<Vec<_>>().join(", ");
-        t.hint = format!("{} It isn't announcing itself, and no device in {looked} has its certificate. If it moved to another network, printer_add {{\"name\": \"{}\", \"host\": \"<new IP>\"}} changes only the address.", t.hint, cfg.name);
+        t.hint = format!("{} It isn't announcing itself, and no device in {looked} has its certificate. If it moved to another network, printer_add {{\"name\": \"{}\", \"host\": \"<new IP>\"}} changes only the address. {}", t.hint, cfg.name, away_hint(&cfg));
         return Err(t);
     };
     cfg.host = ip.clone();
@@ -168,6 +179,10 @@ pub(crate) fn session<'a>(s: &'a mut Studio, name: Option<&str>) -> Result<&'a m
         }
         // log state changes, stages, alerts and progress for agents (wait_for_event)
         crate::events::watch_printer(s.events.clone(), cfg.name.clone(), client.subscribe());
+        // Bambu's code list for this model, so alerts have their texts: checked once a day,
+        // off this thread (connecting never waits for Bambu's server)
+        let dev = only3d_bambu::hms::dev_of(&cfg.serial);
+        std::thread::spawn(move || refresh_hms(&dev, Duration::from_secs(20)));
         let _ = client.wait_for(|st| st.gcode_state != only3d_bambu::GcodeState::Unknown, Duration::from_secs(8));
         s.printer = Some(PrinterSession { cfg, client });
     }
@@ -182,49 +197,52 @@ fn temp(t: &only3d_bambu::Temperature) -> String {
     }
 }
 
-/// Bambu Studio's local HMS database (`ecode` → text), from its data folder or the app bundle.
-/// Empty when Bambu Studio isn't installed.
-fn hms_db() -> &'static std::collections::HashMap<String, String> {
-    static DB: std::sync::OnceLock<std::collections::HashMap<String, String>> = std::sync::OnceLock::new();
-    DB.get_or_init(|| {
-        let mut m = std::collections::HashMap::new();
-        let dirs = [only3d_bambu::bambu_studio_dir().join("hms"), PathBuf::from("/Applications/BambuStudio.app/Contents/Resources/hms")];
-        for e in dirs.iter().flat_map(std::fs::read_dir).flatten().flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if !name.starts_with("hms_en_") {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
-            let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
-            fn walk(v: &Value, m: &mut std::collections::HashMap<String, String>) {
-                match v {
-                    Value::Object(o) => {
-                        // some files list a code with an empty text (F-31): keep looking for one with text
-                        if let (Some(c), Some(t)) = (o.get("ecode").and_then(|x| x.as_str()), o.get("intro").and_then(|x| x.as_str()).map(str::trim).filter(|t| !t.is_empty())) {
-                            m.entry(c.to_ascii_uppercase()).or_insert_with(|| t.to_string());
-                        }
-                        o.values().for_each(|x| walk(x, m));
-                    }
-                    Value::Array(a) => a.iter().for_each(|x| walk(x, m)),
-                    _ => {}
-                }
-            }
-            walk(&v, &mut m);
+/// Where only3d keeps the code lists it downloads: `~/.only3d/hms/`.
+fn hms_cache_dir() -> PathBuf {
+    crate::config_dir().join("hms")
+}
+
+/// Bambu's HMS code lists on this computer (`only3d_bambu::hms`): the ones only3d downloaded,
+/// then Bambu Studio's, from its data folder or the app bundle. Empty when there is neither.
+fn hms_db() -> std::sync::Arc<only3d_bambu::hms::Db> {
+    let mut db = HMS_DB.lock().unwrap_or_else(|e| e.into_inner());
+    db.get_or_insert_with(|| std::sync::Arc::new(only3d_bambu::hms::Db::load(&[hms_cache_dir(), only3d_bambu::bambu_studio_dir().join("hms"), PathBuf::from("/Applications/BambuStudio.app/Contents/Resources/hms")]))).clone()
+}
+static HMS_DB: std::sync::Mutex<Option<std::sync::Arc<only3d_bambu::hms::Db>>> = std::sync::Mutex::new(None);
+
+/// Asks Bambu for the code list of printer model `dev` ("094") when the one here is older than
+/// a day, waiting at most `timeout`, and reads it in. Returns why, when it could not.
+fn refresh_hms(dev: &str, timeout: Duration) -> Option<String> {
+    use only3d_bambu::hms::Refresh;
+    match only3d_bambu::hms::refresh(&hms_cache_dir(), dev, timeout) {
+        Refresh::Updated => {
+            *HMS_DB.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            None
         }
-        m
-    })
+        Refresh::Failed(e) => Some(e),
+        Refresh::Fresh | Refresh::Latest | Refresh::Off => None,
+    }
 }
 
 /// Human description of an HMS or print-error code ("0500_0500_0001_0007", "0700_8011") from
-/// Bambu Studio's local HMS database, when installed and when it has text for the code.
+/// Bambu's code lists, when one is here and has text for the code.
 pub fn hms_text(id: &str) -> Option<String> {
-    hms_db().get(&id.replace('_', "").to_ascii_uppercase()).cloned()
+    match hms_db().lookup(id, None) {
+        only3d_bambu::hms::Lookup::Text(t) => Some(t),
+        _ => None,
+    }
 }
 
-/// What to show for an alert code: its text, or why there is none (F-31: a code showed only
-/// "common (mainboard)", as if that were its meaning).
+/// What to show for an alert code: its text, or why there is none and what is known about it
+/// (F-31: a code showed only "common (mainboard)", as if that were its meaning).
 pub fn alert_text(id: &str) -> String {
-    describe_code(hms_db(), id)
+    describe_code(&hms_db(), id, None).sentence()
+}
+
+/// [`alert_text`] without the page and the neighbouring codes, for the brief status
+/// (`printer_alert` has the rest).
+fn alert_brief(id: &str) -> String {
+    describe_code(&hms_db(), id, None).text
 }
 
 /// Texts only3d knows for codes Bambu's list leaves without one.
@@ -237,12 +255,204 @@ fn known_text(id: &str) -> Option<&'static str> {
     }
 }
 
-fn describe_code(db: &std::collections::HashMap<String, String>, id: &str) -> String {
-    match db.get(&id.replace('_', "").to_ascii_uppercase()) {
-        Some(t) => t.clone(),
-        None if known_text(id).is_some() => known_text(id).unwrap_or_default().to_string(),
-        None if db.is_empty() => "no description here (install Bambu Studio for the code texts, or look the code up on wiki.bambulab.com)".into(),
-        None => "no description: Bambu's code list has no text for it (look it up on wiki.bambulab.com)".into(),
+/// What only3d can say about an alert code.
+#[derive(Debug, Clone, PartialEq)]
+struct CodeInfo {
+    /// Bambu's text (or only3d's own for a code it knows), else what is known without one.
+    text: String,
+    /// Whether `text` describes the alert. When not, `url` and `related` are what there is.
+    described: bool,
+    /// Bambu's list has the code with an empty text: the printer's screen and Bambu Studio show
+    /// nothing for it, so it can't be cleared there and Bambu's page has nothing on it (F-56).
+    hidden: bool,
+    /// The page Bambu Studio opens for the code.
+    url: String,
+    /// Bambu's texts for the nearest codes of the same part of the printer: a hint at the
+    /// subject of a code it left without text.
+    related: Vec<(String, String)>,
+}
+
+impl CodeInfo {
+    /// Everything in one line, for status texts and the event log.
+    fn sentence(&self) -> String {
+        if self.described {
+            return self.text.clone();
+        }
+        let mut t = self.text.clone();
+        if !self.related.is_empty() {
+            t.push_str(&format!(" The nearest codes Bambu describes are {}.", self.related.iter().map(|(c, x)| format!("{c} \"{}\"", x.trim_end_matches('.'))).collect::<Vec<_>>().join(" and ")));
+        }
+        // a hidden code has no page of its own, and the screen shows nothing for it
+        if !self.hidden {
+            t.push_str(&format!(" Bambu's page for it: {} (the printer's screen may say more)", self.url));
+        }
+        t
+    }
+}
+
+fn describe_code(db: &only3d_bambu::hms::Db, id: &str, dev: Option<&str>) -> CodeInfo {
+    use only3d_bambu::hms::Lookup;
+    let url = only3d_bambu::hms::wiki_url(id, dev);
+    let found = db.lookup(id, dev);
+    if let Some(text) = match &found {
+        Lookup::Text(t) => Some(t.clone()),
+        _ => known_text(id).map(str::to_string),
+    } {
+        return CodeInfo { text, described: true, hidden: false, url, related: Vec::new() };
+    }
+    // what the code itself says: "a serious alert from the mainboard"
+    let hex = only3d_bambu::hms::ecode(id);
+    let what = match (hex.len(), u32::from_str_radix(hex.get(..8).unwrap_or(""), 16), u32::from_str_radix(hex.get(8..).unwrap_or(""), 16)) {
+        (16, Ok(attr), Ok(code)) => {
+            let h = only3d_bambu::HmsError::new(attr, code);
+            let from = if h.module == "unknown" { format!("module {:02X}", attr >> 24) } else { format!("the {}", module_name(&h.module)) };
+            match h.severity.as_str() {
+                "unknown" => format!("an alert from {from}"),
+                "info" => format!("a notice from {from}"),
+                sev => format!("a {sev} alert from {from}"),
+            }
+        }
+        _ => "a print error".to_string(),
+    };
+    let hidden = found == Lookup::Untitled || KNOWN_HIDDEN.iter().any(|k| k.eq_ignore_ascii_case(id));
+    let text = match found {
+        _ if hidden => format!(
+            "Bambu hides this alert on the printer's screen and in Bambu Studio (its code list has the code with an empty text), so there is nothing to clear there. It is {what}.{}",
+            camera_of(id).map(|c| format!(" {}", camera_note(c))).unwrap_or_default()
+        ),
+        _ if db.is_empty() => format!(
+            "No description here: Bambu's code list isn't on this computer ({}). It is {what}.",
+            if only3d_bambu::hms::downloads_on() { "only3d downloads it when a printer connects and Bambu's server answers; Bambu Studio brings one too" } else { "downloading it is turned off; Bambu Studio brings one" }
+        ),
+        _ => format!("No description: Bambu's code list doesn't have this code. It is {what}."),
+    };
+    CodeInfo { text, described: false, hidden, url, related: db.related(id, dev, 2) }
+}
+
+/// Codes Bambu's H2D list (checked December 2026) has with an empty text, for a computer
+/// without the list: the live-view camera fault and the three seen next to it (F-56).
+const KNOWN_HIDDEN: [&str; 4] = ["0500_0600_0002_0014", "0500_0400_0001_0056", "0500_0300_0002_0012", "0C00_0100_0002_001A"];
+
+/// The camera a code of the camera family is about. `0500_0600_0002_00xy` are camera faults
+/// up to x = 6, and y names the camera: Bambu's texts for …01 to …04 and …31 to …34 say so.
+fn camera_of(id: &str) -> Option<&'static str> {
+    let hex = only3d_bambu::hms::ecode(id).to_ascii_uppercase();
+    let low = u32::from_str_radix(hex.strip_prefix("050006000002")?, 16).ok()?;
+    if low >= 0x70 {
+        return None;
+    }
+    match low & 0xF {
+        1 => Some("toolhead"),
+        2 => Some("nozzle"),
+        3 => Some("BirdsEye"),
+        4 => Some("Live View"),
+        _ => None,
+    }
+}
+
+/// What a hidden camera alert means for the user.
+fn camera_note(camera: &str) -> String {
+    if camera == "Live View" {
+        "It is a fault of the Live View camera: the live-view camera is down; printing still works; a printer restart brings the camera back.".to_string()
+    } else {
+        format!("It is a fault of the {camera} camera.")
+    }
+}
+
+/// An active alert that says the live-view camera is down (`0500_0600_0002_00x4`).
+fn live_view_alert(hms: &[only3d_bambu::HmsError]) -> Option<&only3d_bambu::HmsError> {
+    hms.iter().find(|h| camera_of(&h.id) == Some("Live View"))
+}
+
+/// How long the user's "ignore for the next print" stands when no print is started.
+const WAIVER_LIFE: Duration = Duration::from_secs(60 * 60);
+
+fn waivers_path() -> PathBuf {
+    crate::config_dir().join("alert_waivers.json")
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// The alert codes the user said to ignore for the next print on `printer` (`printer_alert`
+/// action ignore_for_print), while that still stands. Kept in `~/.only3d/alert_waivers.json`,
+/// so a print from another only3d process (the CLI, an agent's session) sees it.
+fn waived_alerts(printer: &str) -> Vec<String> {
+    let all: Value = std::fs::read_to_string(waivers_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let Some(w) = all.get(printer) else { return Vec::new() };
+    if unix_now().saturating_sub(w["at"].as_u64().unwrap_or(0)) > WAIVER_LIFE.as_secs() {
+        return Vec::new();
+    }
+    w["codes"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect()
+}
+
+/// Sets (or with no codes, ends) what [`waived_alerts`] returns for `printer`.
+fn set_waived_alerts(printer: &str, codes: &[String]) -> std::io::Result<()> {
+    let path = waivers_path();
+    let mut all: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    if codes.is_empty() {
+        if all.as_object_mut().and_then(|m| m.remove(printer)).is_none() {
+            return Ok(());
+        }
+    } else {
+        all[printer] = json!({"codes": codes, "at": unix_now()});
+    }
+    std::fs::create_dir_all(crate::config_dir())?;
+    std::fs::write(path, all.to_string())
+}
+
+/// An alert the preflight would stop on that the user may wave through for one print: fatal or
+/// serious, and without a description, so the printer's screen may show nothing to clear. An
+/// alert with a text is fixed and cleared on the printer; a hidden one doesn't stop a print.
+fn ignorable(h: &only3d_bambu::HmsError, db: &only3d_bambu::hms::Db, dev: Option<&str>) -> bool {
+    let c = describe_code(db, &h.id, dev);
+    stops_print(h) && !h.id.eq_ignore_ascii_case(SIGNED_COMMANDS_HMS) && !c.described && !c.hidden
+}
+
+fn stops_print(h: &only3d_bambu::HmsError) -> bool {
+    h.severity.eq_ignore_ascii_case("fatal") || h.severity.eq_ignore_ascii_case("serious")
+}
+
+/// The preflight's reading of the printer's alerts: `(lines that stop the start, notices)`.
+/// A fatal or serious alert stops it, even one left over from the last job, with two
+/// exceptions (F-56): an alert Bambu hides (its screen shows nothing to clear, and prints run
+/// with it active), and one in `waived`, which the user said to ignore for this print.
+fn alert_gate(hms: &[only3d_bambu::HmsError], db: &only3d_bambu::hms::Db, dev: Option<&str>, waived: &[String], model: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let (mut stops, mut notices) = (Vec::new(), Vec::new());
+    for h in hms {
+        let c = describe_code(db, &h.id, dev);
+        let text = c.sentence();
+        let text = text.trim_end_matches('.');
+        if h.id.eq_ignore_ascii_case(SIGNED_COMMANDS_HMS) {
+            // F-55: the printer refused one of only3d's commands as unsigned (cloud mode, or
+            // Developer Mode off): a start would be refused too, so nobody is asked to approve it
+            stops.push(format!("the printer refuses print starts from only3d (alert {}): it accepts only Bambu's signed commands in cloud mode, or with Developer Mode off. {}", h.id, signed_hint(model)));
+        } else if !stops_print(h) {
+            notices.push(format!("{} ({}): {}", h.id, h.severity, c.sentence()));
+        } else if c.hidden {
+            notices.push(format!("{} ({}, hidden by Bambu, doesn't stop this print): {text}", h.id, h.severity));
+        } else if c.described {
+            stops.push(format!("printer error {} ({}, {}): {text}. Fix it and clear it on the printer's screen, then call print again", h.id, h.severity, h.module));
+        } else if waived.iter().any(|w| w.eq_ignore_ascii_case(&h.id)) {
+            notices.push(format!("{} ({}, ignored for this print as the user approved): {text}", h.id, h.severity));
+        } else {
+            stops.push(format!(
+                "printer error {} ({}, {}): {text}. If the printer's screen shows it, fix and clear it there; if it shows nothing, printer_alert {{\"action\": \"ignore_for_print\"}} asks the user whether to print despite it",
+                h.id, h.severity, h.module
+            ));
+        }
+    }
+    (stops, notices)
+}
+
+/// The module names of `HmsError`, as words.
+fn module_name(module: &str) -> &str {
+    match module {
+        "mc" => "motion controller",
+        "ams" => "AMS",
+        "xcam" => "camera AI (xcam)",
+        m => m,
     }
 }
 
@@ -429,7 +639,12 @@ pub struct AddPrinterIn {
     /// Your name for it, e.g. "h2d".
     pub name: String,
     /// IP on the LAN; another maker's: its URL (http://ip:port).
+    #[serde(default)]
     pub host: String,
+    /// Bambu, away from its network: a SOCKS5 proxy that reaches it (socks5://host:port), used
+    /// when the address doesn't answer. "none" removes it. A VPN routing to it needs none.
+    #[serde(default)]
+    pub via: Option<String>,
     #[serde(default)]
     pub serial: Option<String>,
     /// Bambu: 8-digit LAN access code from its screen. OctoPrint, PrusaLink: API key.
@@ -534,20 +749,36 @@ fn t_add(s: &mut Studio, i: AddPrinterIn) -> Result<ToolOutput, ToolError> {
     let saved = b.printers.iter().find(|p| p.name == i.name || i.serial.as_deref().is_some_and(|sn| p.serial == sn)).cloned();
     let serial = i.serial.clone().or_else(|| saved.as_ref().map(|p| p.serial.clone()));
     let code = i.access_code.clone().or_else(|| saved.as_ref().filter(|p| Some(&p.serial) == serial.as_ref()).map(|p| p.access_code.clone()));
+    let host = if i.host.trim().is_empty() { saved.as_ref().map(|p| p.host.clone()) } else { Some(i.host.trim().to_string()) };
+    let Some(host) = host else {
+        return Err(ToolError::new("missing_field", "a new printer needs its address (host)", "printer_discover finds it; it is also on the printer's screen (Settings → Network)"));
+    };
+    let old_via = saved.as_ref().and_then(|p| p.via.clone());
+    let via = match i.via.as_deref().map(str::trim) {
+        None => old_via.clone(),
+        Some(v) if v.is_empty() || v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("direct") => None,
+        Some(v) => Some(v.to_string()),
+    };
     let (Some(serial), Some(code)) = (serial, code) else {
         return Err(ToolError::new("missing_field", "a Bambu printer needs its serial and LAN access code", "printer_discover finds the serial; the access code is on the printer's screen (Settings → Network)"));
     };
     let mut c = match saved.filter(|p| p.serial == serial && p.access_code == code) {
         // the same printer at a new address keeps its pinned certificate and model
         Some(mut p) => {
-            p.host = i.host.clone();
+            p.host = host.clone();
             p.name = i.name.clone();
             p
         }
-        None => PrinterConfig::new(i.host.clone(), serial, code),
+        None => PrinterConfig::new(host.clone(), serial, code),
     };
     c.name = i.name.clone();
-    c.validate().map_err(bambu_err)?;
+    c.via = via;
+    c.validate().map_err(|e| match c.proxy() {
+        Err(_) => ToolError::new("invalid_via", e.to_string(), "via is a SOCKS5 proxy on a machine that can reach the printer, like socks5://127.0.0.1:1055 (\"none\" removes it); see docs/remote-access.md"),
+        Ok(_) => bambu_err(e),
+    })?;
+    let route = c.via_text();
+    let rerouted = c.via != old_via;
     let moved = b.printers.iter().find(|p| p.serial == c.serial && p.host != c.host).map(|p| p.host.clone());
     b.printers.retain(|p| p.name != c.name && p.serial != c.serial);
     b.printers.push(c);
@@ -556,16 +787,24 @@ fn t_add(s: &mut Studio, i: AddPrinterIn) -> Result<ToolOutput, ToolError> {
     }
     save_book(&b)?;
     // a live connection to the old address is dropped, so the next call uses the new one
-    if moved.is_some() {
+    if moved.is_some() || rerouted {
         s.printer = None;
     }
-    let what = moved.map(|old| format!("Moved printer '{}' from {old} to {}", i.name, i.host)).unwrap_or_else(|| format!("Saved printer '{}'", i.name));
-    Ok(ToolOutput::text(format!("{what} in {} (readable only by you). Next: printer_status.", book_path().display())))
+    let what = moved.map(|old| format!("Moved printer '{}' from {old} to {host}", i.name)).unwrap_or_else(|| format!("Saved printer '{}'", i.name));
+    let remote = match (&route, rerouted) {
+        (Some(via), _) => format!(" When {host} doesn't answer directly, it is reached through {via}."),
+        (None, true) => " Its remote route is removed.".to_string(),
+        (None, false) => String::new(),
+    };
+    Ok(ToolOutput::text(format!("{what} in {} (readable only by you).{remote} Next: printer_status.", book_path().display())))
 }
 
 /// `printer_add` for another maker's printer.
 fn add_host(s: &mut Studio, i: AddPrinterIn, kind: &str) -> Result<ToolOutput, ToolError> {
     use crate::hostprint::{HostKind, HostPrinter};
+    if i.host.trim().is_empty() {
+        return Err(ToolError::new("missing_field", "this printer needs its URL (host)", "like http://192.168.1.42:7125"));
+    }
     let k = HostKind::parse(kind).ok_or_else(|| ToolError::new("bad_kind", format!("unknown printer kind '{kind}'"), "bambu, moonraker (Klipper), octoprint or prusalink"))?;
     let Some(machine) = i.machine.clone() else {
         return Err(ToolError::new("missing_field", "say which printer it is (machine: its printer preset)", "list_presets {\"kind\": \"machine\", \"query\": \"<model>\"} finds it"));
@@ -594,11 +833,11 @@ fn t_list(_s: &mut Studio, _: crate::tools::Empty) -> Result<ToolOutput, ToolErr
     let mut lines: Vec<String> = b
         .printers
         .iter()
-        .map(|p| format!("- {}{}: {} serial {} {}", p.name, if b.default.as_deref() == Some(&p.name) { " (default)" } else { "" }, p.host, p.serial, if p.cert_sha256.is_some() { "cert pinned" } else { "cert not pinned yet" }))
+        .map(|p| format!("- {}{}: {} serial {} {}{}", p.name, if b.default.as_deref() == Some(&p.name) { " (default)" } else { "" }, p.host, p.serial, if p.cert_sha256.is_some() { "cert pinned" } else { "cert not pinned yet" }, p.via_text().map(|v| format!(", remote route {v}")).unwrap_or_default()))
         .collect();
     lines.extend(b.hosts.iter().map(|h| format!("- {}{}: {} on {}, {}", h.name, if b.default.as_deref() == Some(&h.name) { " (default)" } else { "" }, h.kind.label(), h.url, h.machine.as_deref().unwrap_or("printer preset not set"))));
     Ok(ToolOutput::text(if lines.is_empty() { "No printers configured. Use printer_discover then printer_add.".into() } else { lines.join("\n") })
-        .with_data(json!(b.printers.iter().map(|p| json!({"name": p.name, "host": p.host, "serial": p.serial, "pinned": p.cert_sha256.is_some()})).collect::<Vec<_>>())))
+        .with_data(json!(b.printers.iter().map(|p| json!({"name": p.name, "host": p.host, "serial": p.serial, "pinned": p.cert_sha256.is_some(), "via": p.via_text()})).collect::<Vec<_>>())))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -608,9 +847,15 @@ pub struct StatusIn {
     /// Key facts only (~0.5 KB, not ~8 KB): for polling.
     #[serde(default)]
     pub brief: bool,
+    /// Instead: which ports answer, directly and by the remote route.
+    #[serde(default)]
+    pub reach: bool,
 }
 
 fn t_status(s: &mut Studio, i: StatusIn) -> Result<ToolOutput, ToolError> {
+    if i.reach && pick_host(&load_book(), i.name.as_deref()).is_none() {
+        return reach(i.name.as_deref());
+    }
     if i.brief && pick_host(&load_book(), i.name.as_deref()).is_none() {
         let ps = session(s, i.name.as_deref())?;
         let (text, data) = brief_status(&ps.cfg.name, &ps.client.status());
@@ -636,11 +881,11 @@ pub fn brief_status(name: &str, st: &PrinterStatus) -> (String, Value) {
 Bed {}; {}", temp(&st.bed), nozzles.join("; ")));
     if let Some(pe) = &st.print_error {
         t.push_str(&format!("
-Print error {}: {}", pe.id, alert_text(&pe.id)));
+Print error {}: {}", pe.id, alert_brief(&pe.id)));
     }
     for h in &st.hms {
         t.push_str(&format!("
-HMS {} {}: {}", h.id, h.severity, alert_text(&h.id)));
+HMS {} {}: {}", h.id, h.severity, alert_brief(&h.id)));
     }
     let data = json!({
         "state": st.gcode_state.as_str(), "stage": st.stage_name, "progress_percent": st.progress_percent,
@@ -1065,28 +1310,15 @@ fn t_print(s: &mut Studio, i: PrintIn) -> Result<ToolOutput, ToolError> {
     let objs = s.evaluated()?;
     let errors: Vec<String> = only3d_model::check(&s.project, &objs, &s.bed).into_iter().filter(|f| f.severity == only3d_model::Severity::Error).map(|f| f.message).collect();
     checklist.push((errors.is_empty(), if errors.is_empty() { "printability checks pass".into() } else { format!("printability errors: {}", errors.join("; ")) }));
-    // 2. printer state: idle, with storage, and no error of its own (a fatal or serious HMS
-    //    stops a print, even one left over from the last job)
+    // 2. printer state: idle, with storage, and no error of its own (`alert_gate`)
     let idle = !st.gcode_state.is_busy();
     checklist.push((idle, format!("printer state {}", st.gcode_state)));
     if st.sdcard == Some(false) {
         checklist.push((false, "no storage in the printer: plug a USB flash drive into the H2D's top port (microSD on X1/P1/A1); LAN uploads need it, cloud jobs use internal storage".into()));
     }
-    // F-55: the printer refused one of only3d's commands as unsigned (cloud mode, or Developer
-    // Mode off): a start would be refused too, so nobody is asked to approve it
-    let signed_only = |h: &only3d_bambu::HmsError| h.id.eq_ignore_ascii_case(SIGNED_COMMANDS_HMS);
-    let blocking = |h: &&only3d_bambu::HmsError| h.severity.eq_ignore_ascii_case("fatal") || h.severity.eq_ignore_ascii_case("serious") || signed_only(h);
-    for h in st.hms.iter().filter(blocking) {
-        checklist.push((
-            false,
-            if signed_only(h) {
-                format!("the printer refuses print starts from only3d (alert {}): it accepts only Bambu's signed commands in cloud mode, or with Developer Mode off. {}", h.id, signed_hint(model.as_deref()))
-            } else {
-                format!("printer error {} ({}, {}): {}. Fix it and clear it on the printer's screen, then call print again", h.id, h.severity, h.module, alert_text(&h.id).trim_end_matches('.'))
-            },
-        ));
-    }
-    let notices: Vec<String> = st.hms.iter().filter(|h| !blocking(h)).map(|h| format!("{} ({}): {}", h.id, h.severity, alert_text(&h.id))).collect();
+    let dev = s.printer.as_ref().map(|p| only3d_bambu::hms::dev_of(&p.cfg.serial));
+    let (stops, notices) = alert_gate(&st.hms, &hms_db(), dev.as_deref(), &waived_alerts(&printer), model.as_deref());
+    checklist.extend(stops.into_iter().map(|m| (false, m)));
     // 3. filament: each project filament's tray, what is on it, the nozzle it feeds and enough of
     //    it. Another line or colour than the project's is the user's call: a tray matched here
     //    with one is asked about, never ticked.
@@ -1199,7 +1431,9 @@ fn t_print(s: &mut Studio, i: PrintIn) -> Result<ToolOutput, ToolError> {
     if !i.confirm {
         // show the plate (when the LAN camera is on) so whoever confirms can see it is clear
         let cfg = s.printer.as_ref().map(|p| p.cfg.clone());
-        let snap = cfg.as_ref().and_then(|c| t_camera(s, CameraIn { name: Some(c.name.clone()) }).ok());
+        // not while the printer says its live-view camera is down: nothing answers there
+        let camera_down = live_view_alert(&st.hms).map(|h| h.id.clone());
+        let snap = cfg.as_ref().filter(|_| camera_down.is_none()).and_then(|c| t_camera(s, CameraIn { name: Some(c.name.clone()) }).ok());
         let ps = session(s, i.name.as_deref())?;
         let mut out = ToolOutput::text(format!(
             "Ready to print on '{}' ({summary}):\n{check_text}{on_printer}{notes}\n{}{}Make sure the plate is clear and is the {} the project expects. Call print again with {} to upload and start — only if the user asked to start it.",
@@ -1213,6 +1447,8 @@ fn t_print(s: &mut Studio, i: PrintIn) -> Result<ToolOutput, ToolError> {
         if let Some(snap) = snap {
             out.images.extend(snap.images);
             out.text.push_str("\nAttached: a camera picture of the plate — check it is empty.");
+        } else if let Some(code) = camera_down {
+            out.text.push_str(&format!("\nNo camera picture of the plate: the printer's live-view camera is down (alert {code}). Ask the user to look that the plate is empty."));
         }
         return Ok(out);
     }
@@ -1254,6 +1490,8 @@ fn t_print(s: &mut Studio, i: PrintIn) -> Result<ToolOutput, ToolError> {
     if !ack.acknowledged && !had_alert && ps.client.status().hms.iter().any(|h| h.id.eq_ignore_ascii_case(SIGNED_COMMANDS_HMS)) {
         return Err(unsigned_start_refused(&up.remote_name, "", model.as_deref()));
     }
+    // the user's "ignore for the next print" was for this one
+    let _ = set_waived_alerts(&printer, &[]);
     let mut started = Started { printer, gcode, at: std::time::Instant::now(), before: (st.gcode_state.as_str().to_string(), st.subtask_name.clone()), record: None };
     s.last_start = Some(started.clone());
     // inventory: a traceable print record (project version, objects, spools) charging the spool
@@ -1383,40 +1621,71 @@ pub struct CameraIn {
     pub name: Option<String>,
 }
 
-fn t_camera(_s: &mut Studio, i: CameraIn) -> Result<ToolOutput, ToolError> {
-    let (name, jpg) = camera_jpeg(i.name.as_deref(), None)?;
+fn t_camera(s: &mut Studio, i: CameraIn) -> Result<ToolOutput, ToolError> {
+    let (name, jpg) = match camera_jpeg(i.name.as_deref(), None) {
+        Ok(got) => got,
+        // no picture: when the printer itself says its live-view camera is down, say that
+        Err(e) if matches!(e.code.as_str(), "camera_unavailable" | "camera_failed" | "camera_timeout") => {
+            let hms = session(s, i.name.as_deref()).map(|ps| ps.client.status().hms).unwrap_or_default();
+            return Err(camera_error(e, &hms));
+        }
+        Err(e) => return Err(e),
+    };
     Ok(ToolOutput::text(format!("Chamber camera snapshot from '{name}' ({} KB JPEG).", jpg.len() / 1024)).with_data(json!({"bytes": jpg.len()})).with_jpeg(jpg, "chamber camera"))
 }
 
+/// A failed camera grab while the printer reports its live-view camera down (F-56): the
+/// service behind port 322 is gone, which no setting brings back. Otherwise `e` as it is.
+fn camera_error(e: ToolError, hms: &[only3d_bambu::HmsError]) -> ToolError {
+    match live_view_alert(hms) {
+        Some(h) => ToolError::new(
+            "camera_service_down",
+            format!("the printer's live-view service is down (alert {}, which Bambu hides on the printer's screen); no picture can be taken ({})", h.id, e.message),
+            "restart the printer (power off and on) to bring the camera back. Printing works without it: print skips the plate photo, so ask the user to check that the plate is empty",
+        ),
+        None => e,
+    }
+}
+
+/// The named (or default) Bambu printer's saved settings.
+pub(crate) fn pick_printer(name: Option<&str>) -> Result<PrinterConfig, ToolError> {
+    pick(&load_book(), name)
+}
+
 /// One JPEG frame from a printer's chamber camera: `(printer name, jpeg bytes)`. `width`
-/// scales the frame down (RTSPS cameras only), e.g. for a live preview. Needs no session, so
-/// a GUI can poll it from its own thread.
+/// scales the frame down (RTSPS cameras only), e.g. for a preview. Needs no session, so a GUI
+/// can call it from its own thread. While this process has a live view of the printer open
+/// ([`crate::camera::LiveView`]), the frame comes from that session (at its full size) and no
+/// second one is opened; otherwise one RTSPS session is opened for the frame and closed again.
 pub fn camera_jpeg(name: Option<&str>, width: Option<u32>) -> Result<(String, Vec<u8>), ToolError> {
     let cfg = pick(&load_book(), name)?;
+    use only3d_bambu::camera::RTSPS_PORT;
+    // the printer says it isn't serving its live view: nothing to connect to (F-57)
+    if let Some(e) = crate::camera::refused_by_printer(&cfg.name) {
+        return Err(e);
+    }
+    if let Some(r) = crate::camera::live_snapshot(&cfg.name) {
+        return r.map(|jpg| (cfg.name.clone(), jpg));
+    }
     // 1) X1/H2D: RTSPS on 322 (needs "LAN Only Liveview" on the printer), one frame via ffmpeg
-    let rtsp_open = std::net::TcpStream::connect_timeout(&format!("{}:322", cfg.host).parse().map_err(|_| ToolError::new("bad_host", "printer host is not an IP", ""))?, Duration::from_secs(2)).is_ok();
-    let jpg = if rtsp_open {
-        let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-        let on_path = || std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(exe)).find(|f| f.is_file()));
-        let ffmpeg = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"].into_iter().map(PathBuf::from).find(|p| p.exists()).or_else(on_path).ok_or_else(|| ToolError::new("ffmpeg_missing", "the H2D camera is an RTSPS H.264 stream and decoding it needs ffmpeg", "brew install ffmpeg"))?;
-        // The printer serves one RTSPS viewer at a time: grabs from every only3d process
-        // (GUI live view, CLI, MCP) take turns through a lock file.
-        let lock_path = crate::config_dir().join("camera.lock");
-        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path).map_err(|e| ToolError::new("camera_failed", format!("camera lock {}: {e}", lock_path.display()), ""))?;
-        let waited = std::time::Instant::now();
-        loop {
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) if waited.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(100)),
-                Err(_) => return Err(ToolError::new("camera_busy", "another only3d process has been using the printer camera for 20 s", "try again in a moment")),
-            }
-        }
+    let rtsp = only3d_bambu::route::dial(&cfg, RTSPS_PORT, Duration::from_secs(2)).ok().map(|(_, route)| route);
+    let jpg = if let Some(route) = rtsp {
+        let ffmpeg = crate::camera::ffmpeg()?;
+        // The printer serves one RTSPS viewer at a time: every only3d process (GUI live view,
+        // CLI, MCP) takes turns through a lock file.
+        let lock = crate::camera::lock(&cfg)?;
+        // ffmpeg can't use the remote route's proxy: it gets a port on this computer that does
+        let forward = match route {
+            only3d_bambu::Route::Proxy => Some(only3d_bambu::route::forward_local(&cfg, RTSPS_PORT, Duration::from_secs(10)).map_err(bambu_err)?),
+            only3d_bambu::Route::Direct => None,
+        };
+        let stream = forward.as_ref().map(|f| f.addr.to_string()).unwrap_or_else(|| only3d_bambu::route::host_port(&cfg.host, RTSPS_PORT));
+        // after its one frame ffmpeg closes the session itself, with a teardown
         let mut child = only3d_model::proc::command(ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp", "-tls_verify", "0", "-timeout", "8000000", "-i"])
-            .arg(format!("rtsps://bblp:{}@{}:322/streaming/live/1", cfg.access_code, cfg.host))
+            .args(crate::camera::input_args(&format!("rtsps://bblp:{}@{stream}/streaming/live/1", cfg.access_code)))
             .args(width.map(|w| vec!["-vf".to_string(), format!("scale={w}:-2")]).unwrap_or_default())
             .args(["-frames:v", "1", "-f", "image2", "-c:v", "mjpeg", "-q:v", "3", "pipe:1"])
-            .stdin(std::process::Stdio::null())
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -1435,13 +1704,14 @@ pub fn camera_jpeg(name: Option<&str>, width: Option<u32>) -> Result<(String, Ve
                 Ok(Some(st)) => break Some(st),
                 Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
                 _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    // ask it to close its session (a teardown); it is killed only if it doesn't
+                    crate::camera::stop(&mut child);
                     break None;
                 }
             }
         };
         let (stdout, stderr) = reader.join().unwrap_or_default();
+        drop(forward);
         drop(lock);
         let Some(status) = status else {
             return Err(ToolError::new("camera_timeout", "the chamber camera sent no frame within 15 s", "check that the camera is on and LAN Only Liveview is enabled; the printer may be busy with another viewer (Bambu Studio, Handy)"));
@@ -1460,6 +1730,51 @@ pub fn camera_jpeg(name: Option<&str>, width: Option<u32>) -> Result<(String, Ve
         })?
     };
     Ok((cfg.name.clone(), jpg))
+}
+
+/// The printer's ports, with what each is for.
+const REACH_PORTS: [(u16, &str, &str); 4] =
+    [(8883, "status", "status and control (MQTT)"), (990, "files", "files and the print upload (FTPS)"), (only3d_bambu::camera::RTSPS_PORT, "camera_rtsps", "camera, X1 and H2 series (RTSPS)"), (only3d_bambu::camera::CAMERA_PORT, "camera_jpeg", "camera, P1 and A1 series")];
+
+/// Which of a printer's ports answer, straight at its address and through its remote route.
+/// `printer_status {reach: true}`.
+fn reach(name: Option<&str>) -> Result<ToolOutput, ToolError> {
+    use only3d_bambu::Route;
+    let cfg = pick(&load_book(), name)?;
+    let via = cfg.via_text();
+    let routes: &[Route] = if via.is_some() { &[Route::Direct, Route::Proxy] } else { &[Route::Direct] };
+    let wait = Duration::from_secs(3);
+    let answers: Vec<Vec<bool>> = std::thread::scope(|sc| {
+        let jobs: Vec<Vec<_>> = REACH_PORTS.iter().map(|(port, ..)| routes.iter().map(|r| sc.spawn(|| only3d_bambu::route::dial_route(&cfg, *r, *port, wait).is_ok())).collect()).collect();
+        jobs.into_iter().map(|row| row.into_iter().map(|j| j.join().unwrap_or(false)).collect()).collect()
+    });
+    let on = |route: usize, key: &str| REACH_PORTS.iter().zip(&answers).any(|((_, k, _), a)| *k == key && a.get(route).copied().unwrap_or(false));
+    // a route works when it carries status and the upload; the camera is told apart below
+    let works = |route: usize| on(route, "status") && on(route, "files");
+    let camera = |route: usize| on(route, "camera_rtsps") || on(route, "camera_jpeg");
+    let used = (0..routes.len()).find(|r| works(*r)).or_else(|| (0..routes.len()).find(|r| on(*r, "status")));
+    let yes_no = |b: bool| if b { "answers" } else { "no answer" };
+    let mut t = match (used, &via) {
+        (Some(0), _) if works(0) => format!("'{}' at {} answers directly{}.", cfg.name, cfg.host, if camera(0) { "" } else { ", except its camera" }),
+        (Some(1), Some(v)) if works(1) => format!("'{}' at {} doesn't answer directly; it is reached through its remote route {v}{}.", cfg.name, cfg.host, if camera(1) { "" } else { ", except its camera" }),
+        (Some(r), _) => format!("'{}' at {} answers only in part ({}): status works, prints can't be sent.", cfg.name, cfg.host, if r == 0 { "directly".to_string() } else { format!("through {}", via.clone().unwrap_or_default()) }),
+        (None, _) => format!("'{}' at {} doesn't answer{}.", cfg.name, cfg.host, via.as_ref().map(|v| format!(", directly or through its remote route {v}")).unwrap_or_default()),
+    };
+    for ((port, _, what), a) in REACH_PORTS.iter().zip(&answers) {
+        let cols: Vec<String> = routes.iter().zip(a).map(|(r, ok)| format!("{} {}", if *r == Route::Direct { "direct:" } else { "remote route:" }, yes_no(*ok))).collect();
+        t.push_str(&format!("\n- {port} {what}: {}", cols.join(", ")));
+    }
+    let full = used.is_some_and(works);
+    if !full {
+        t.push_str(&format!("\n{}", away_hint(&cfg)));
+        if used.is_some() {
+            t.push_str(" A single forwarded port carries status only: the upload opens more ports, so a print needs a routed VPN or the SOCKS5 route.");
+        }
+    } else if used.is_some_and(|r| !camera(r)) {
+        t.push_str("\nThe camera: on the X1 and H2 series, turn on \"LAN Only Liveview\" on the printer (Settings → Network).");
+    }
+    let data: Vec<Value> = REACH_PORTS.iter().zip(&answers).map(|((port, key, _), a)| json!({"port": port, "for": key, "direct": a[0], "via": a.get(1)})).collect();
+    Ok(ToolOutput::text(t).with_data(json!({"printer": cfg.name, "host": cfg.host, "via": via, "route": used.map(|r| routes[r].label()), "reachable": full, "ports": data})))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1784,27 +2099,65 @@ pub struct AlertIn {
     #[serde(default)]
     pub name: Option<String>,
     /// list (default) | resume | stop | ignore | dont_remind | ok | ams_done | ams_retry | ams_abort
+    /// | ignore_for_print (the next print starts despite an undescribed alert).
     #[serde(default)]
     pub action: Option<String>,
+    /// ignore_for_print: one alert's code.
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 fn t_alert(s: &mut Studio, i: AlertIn) -> Result<ToolOutput, ToolError> {
     let ps = session(s, i.name.as_deref())?;
     let st = ps.client.status();
     let raw = ps.client.raw_state();
-    let dev: String = ps.cfg.serial.chars().take(3).collect();
+    let dev = only3d_bambu::hms::dev_of(&ps.cfg.serial);
     let job_id = raw.pointer("/print/job_id").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default();
+    // a code Bambu's lists here have no text for: ask Bambu for this model's list, once a day
+    let codes: Vec<&str> = st.print_error.iter().map(|pe| pe.id.as_str()).chain(st.hms.iter().map(|h| h.id.as_str())).collect();
+    let lookup_failed = if codes.iter().any(|c| !describe_code(&hms_db(), c, Some(&dev)).described) { refresh_hms(&dev, Duration::from_secs(8)) } else { None };
+    let db = hms_db();
+    let describe = |id: &str| {
+        let c = describe_code(&db, id, Some(&dev));
+        let more = if c.described {
+            json!({})
+        } else if c.hidden {
+            // Bambu has no page for a code it hides
+            json!({"hidden": true, "related": c.related.iter().map(|(code, text)| json!({"code": code, "text": text})).collect::<Vec<_>>()})
+        } else {
+            json!({"url": c.url, "related": c.related.iter().map(|(code, text)| json!({"code": code, "text": text})).collect::<Vec<_>>()})
+        };
+        (c.text, c.described, more)
+    };
     // the alert that pauses the job is `print_error`; HMS entries are listed with it
     let mut alerts: Vec<Value> = Vec::new();
+    let with = |mut a: Value, more: Value| {
+        if let (Some(a), Some(more)) = (a.as_object_mut(), more.as_object()) {
+            a.extend(more.clone());
+        }
+        a
+    };
     if let Some(pe) = &st.print_error {
         let hex = pe.id.replace('_', "");
         let offered = only3d_bambu::recovery::offered_actions(&dev, &hex);
-        let text = hms_text(&pe.id).or_else(|| print_error_text(&dev, &hex)).unwrap_or_else(|| alert_text(&pe.id));
-        alerts.push(json!({"kind": "print_error", "code": pe.id, "text": text,
-            "actions": offered.as_ref().map(|o| o.iter().map(|(a, label)| json!({"action": a.name(), "label": label})).collect::<Vec<_>>())}));
+        let (text, described, more) = describe(&pe.id);
+        alerts.push(with(
+            json!({"kind": "print_error", "code": pe.id, "text": text, "described": described,
+            "actions": offered.as_ref().map(|o| o.iter().map(|(a, label)| json!({"action": a.name(), "label": label})).collect::<Vec<_>>())}),
+            more,
+        ));
     }
+    let waived = waived_alerts(&ps.cfg.name);
     for h in &st.hms {
-        alerts.push(json!({"kind": "hms", "code": h.id, "severity": h.severity, "module": h.module, "text": alert_text(&h.id)}));
+        let (text, described, more) = describe(&h.id);
+        let mut a = with(json!({"kind": "hms", "code": h.id, "severity": h.severity, "module": h.module, "text": text, "described": described}), more);
+        // what the next print makes of it (the preflight's `alert_gate`)
+        if waived.iter().any(|w| w.eq_ignore_ascii_case(&h.id)) {
+            a["ignored_for_print"] = json!(true);
+        } else if ignorable(h, &db, Some(&dev)) {
+            a["actions"] = json!([{"action": "ignore_for_print", "label": "Print despite this alert (the next print only)"}]);
+        }
+        alerts.push(a);
     }
     let action = i.action.as_deref().unwrap_or("list");
     if action == "list" {
@@ -1815,12 +2168,40 @@ fn t_alert(s: &mut Studio, i: AlertIn) -> Result<ToolOutput, ToolError> {
                 .iter()
                 .map(|a| {
                     let acts = a["actions"].as_array().map(|x| x.iter().map(|y| format!("{} (\"{}\")", y["action"].as_str().unwrap_or(""), y["label"].as_str().unwrap_or(""))).collect::<Vec<_>>().join(", "));
-                    format!("{} {}: {}{}", a["kind"].as_str().unwrap_or(""), a["code"].as_str().unwrap_or(""), a["text"].as_str().unwrap_or(""), acts.map(|x| format!("\n  actions: {x}")).unwrap_or_default())
+                    let related: String = a["related"].as_array().into_iter().flatten().map(|r| format!("\n  near it: {} \"{}\"", r["code"].as_str().unwrap_or(""), r["text"].as_str().unwrap_or(""))).collect();
+                    let page = a["url"].as_str().map(|u| format!("\n  Bambu's page: {u}")).unwrap_or_default();
+                    format!("{} {}: {}{related}{page}{}", a["kind"].as_str().unwrap_or(""), a["code"].as_str().unwrap_or(""), a["text"].as_str().unwrap_or(""), acts.map(|x| format!("\n  actions: {x}")).unwrap_or_default())
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
+                + &lookup_failed.as_ref().map(|e| format!("\n(Bambu's newest code list could not be downloaded: {e}. only3d tries again in ten minutes.)")).unwrap_or_default()
         };
-        return Ok(ToolOutput::text(text).with_data(json!({"alerts": alerts, "state": st.gcode_state.as_str()})));
+        return Ok(ToolOutput::text(text).with_data(json!({"alerts": alerts, "state": st.gcode_state.as_str(), "code_list_error": lookup_failed})));
+    }
+    if action == "ignore_for_print" {
+        let name = ps.cfg.name.clone();
+        let wanted: Vec<&only3d_bambu::HmsError> = st.hms.iter().filter(|h| i.code.as_deref().is_none_or(|c| only3d_bambu::hms::ecode(c).eq_ignore_ascii_case(&only3d_bambu::hms::ecode(&h.id)))).collect();
+        if let (Some(code), true) = (&i.code, wanted.is_empty()) {
+            return Err(ToolError::new("no_alert", format!("{name} has no active alert {code}"), "printer_alert list shows the active alerts"));
+        }
+        let codes: Vec<String> = wanted.iter().filter(|h| ignorable(h, &db, Some(&dev))).map(|h| h.id.clone()).collect();
+        if codes.is_empty() {
+            let why = match wanted.first() {
+                None => "it has no active alert".to_string(),
+                Some(h) if h.id.eq_ignore_ascii_case(SIGNED_COMMANDS_HMS) => format!("alert {} means the printer refuses only3d's print starts, and ignoring it doesn't change that", h.id),
+                Some(h) if !stops_print(h) || describe_code(&db, &h.id, Some(&dev)).hidden => format!("alert {} doesn't stop a print", h.id),
+                Some(h) => format!("alert {} has a description, so the printer's screen shows it: fix it and clear it there", h.id),
+            };
+            return Err(ToolError::new("alert_not_ignorable", format!("nothing to ignore on {name}: {why}"), "call print for the preflight: it lists what stops a start"));
+        }
+        set_waived_alerts(&name, &codes).map_err(|e| ToolError::new("io_error", format!("could not save the choice: {e}"), ""))?;
+        return Ok(ToolOutput::text(format!(
+            "{name}: the next print starts despite {} {}. This holds for one print, started within {} minutes; the alert stays on the printer.",
+            if codes.len() == 1 { "alert" } else { "alerts" },
+            codes.join(", "),
+            WAIVER_LIFE.as_secs() / 60
+        ))
+        .with_data(json!({"ignored_for_print": codes})));
     }
     let a = only3d_bambu::recovery::AlertAction::parse(action).ok_or_else(|| ToolError::new("bad_input", format!("unknown alert action '{action}'"), "use list to see the actions the current alert offers"))?;
     let Some(pe) = &st.print_error else {
@@ -1841,20 +2222,6 @@ fn t_alert(s: &mut Studio, i: AlertIn) -> Result<ToolOutput, ToolError> {
         Err(e) => return Err(ToolError::new(e.code(), e.to_string(), e.hint())),
     };
     Ok(ToolOutput::text(format!("{}: {action} on alert {}: {ack}.", ps.cfg.name, pe.id)).with_data(json!({"payload": payload, "reply": ack})))
-}
-
-/// Text of a `print_error` code from Bambu Studio's per-model HMS file (device_error list).
-fn print_error_text(dev: &str, hex: &str) -> Option<String> {
-    for p in [only3d_bambu::bambu_studio_dir().join(format!("hms/hms_en_{dev}.json")), PathBuf::from(format!("/Applications/BambuStudio.app/Contents/Resources/hms/hms_en_{dev}.json"))] {
-        let Ok(t) = std::fs::read_to_string(p) else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
-        if let Some(list) = v.pointer("/data/device_error/en").and_then(Value::as_array) {
-            if let Some(e) = list.iter().find(|e| e.get("ecode").and_then(Value::as_str).is_some_and(|c| c.eq_ignore_ascii_case(hex))) {
-                return e.get("intro").and_then(Value::as_str).map(str::to_string);
-            }
-        }
-    }
-    None
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -2066,16 +2433,146 @@ mod tests {
     }
 
     /// F-31: a code with no text says so; an empty text in Bambu's list isn't a description.
+    /// Without one, the alert says what the code itself tells, what Bambu says of the codes
+    /// next to it, and where Bambu's page is.
     #[test]
     fn alert_codes_without_text_say_so() {
-        let mut db = std::collections::HashMap::new();
-        assert!(describe_code(&db, "0500_0200_0003_000A").contains("install Bambu Studio"));
-        db.insert("07008011".to_string(), "AMS filament ran out.".to_string());
-        assert_eq!(describe_code(&db, "0700_8011"), "AMS filament ran out.");
-        assert!(describe_code(&db, "0500_0200_0003_000A").starts_with("no description: Bambu's code list has no text"));
+        use only3d_bambu::hms::Db;
+        let none = Db::default();
+        let c = describe_code(&none, "0500_0200_0003_000A", None);
+        assert!(!c.described && c.text.contains("isn't on this computer") && c.text.contains("a common alert from the mainboard"), "{}", c.text);
+        let dir = std::env::temp_dir().join(format!("only3d-alert-codes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = json!([
+            {"ecode": "0500060000020014", "intro": ""},
+            {"ecode": "0500060000020034", "intro": "Live View camera is not connected. Please check the hardware and cable connections."},
+            {"ecode": "0500060000020004", "intro": "The Live View camera is not in place."},
+            {"ecode": "05000600000200A1", "intro": "Far away."},
+        ]);
+        std::fs::write(dir.join("hms_en_094.json"), json!({"ver": "202611010000", "data": {"device_hms": {"en": rows}, "device_error": {"en": [{"ecode": "07008011", "intro": "AMS filament ran out."}]}}}).to_string()).unwrap();
+        let db = Db::load(std::slice::from_ref(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        let c = describe_code(&db, "0700_8011", Some("094"));
+        assert!(c.described && c.text == "AMS filament ran out." && c.sentence() == c.text);
+        // listed with an empty text
+        let c = describe_code(&db, "0500_0600_0002_0014", Some("094"));
+        assert!(!c.described && c.hidden, "{c:?}");
+        assert_eq!(
+            c.text,
+            "Bambu hides this alert on the printer's screen and in Bambu Studio (its code list has the code with an empty text), so there is nothing to clear there. It is a serious alert from the mainboard. It is a fault of the Live View camera: the live-view camera is down; printing still works; a printer restart brings the camera back."
+        );
+        assert_eq!(c.related.iter().map(|(code, _)| code.as_str()).collect::<Vec<_>>(), ["0500_0600_0002_0004", "0500_0600_0002_0034"]);
+        assert_eq!(c.url, "https://e.bambulab.com/index.php?e=0500060000020014&d=094&s=device_hms&lang=en");
+        let line = c.sentence();
+        // F-56: no page for a code Bambu hides (it has none), the neighbours stay
+        assert!(line.contains("0500_0600_0002_0004 \"The Live View camera is not in place\" and 0500_0600_0002_0034") && !line.contains("e.bambulab.com") && !line.contains("screen may say more"), "{line}");
+        // not listed at all, from a module without a name
+        let c = describe_code(&db, "1200_0200_0004_000A", Some("094"));
+        assert!(c.text == "No description: Bambu's code list doesn't have this code. It is a notice from module 12." && c.related.is_empty(), "{}", c.text);
+        assert!(describe_code(&db, "0300_4000", None).text.ends_with("It is a print error."));
         // F-55: a code only3d knows, with or without Bambu's list
-        assert!(describe_code(&db, "0500_0500_0001_0007").contains("Developer Mode"));
-        assert!(describe_code(&std::collections::HashMap::new(), "0500_0500_0001_0007").contains("refused a command"));
+        assert!(describe_code(&db, "0500_0500_0001_0007", None).text.contains("Developer Mode"));
+        let c = describe_code(&none, "0500_0500_0001_0007", None);
+        assert!(c.described && c.text.contains("refused a command"));
+    }
+
+    /// A code list like Bambu's for the H2D: the live-view fault and a task-family code with
+    /// empty texts, and a described nozzle alert.
+    fn h2d_codes() -> only3d_bambu::hms::Db {
+        let dir = std::env::temp_dir().join(format!("only3d-alert-gate-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = json!([
+            {"ecode": "0500060000020014", "intro": ""},
+            {"ecode": "0500040000010056", "intro": ""},
+            {"ecode": "0500060000020004", "intro": "The Live View camera is not in place."},
+            {"ecode": "0300010000010007", "intro": "The nozzle temperature is abnormal."},
+        ]);
+        std::fs::write(dir.join("hms_en_094.json"), json!({"ver": "202612241011", "data": {"device_hms": {"en": rows}, "device_error": {"en": []}}}).to_string()).unwrap();
+        let db = only3d_bambu::hms::Db::load(std::slice::from_ref(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        db
+    }
+
+    /// F-56: alerts Bambu hides (listed with an empty text) don't stop a print: the printer's
+    /// screen shows nothing to clear, and prints run with them active. They are notices, and
+    /// the live-view one says what it is and what to do.
+    #[test]
+    fn hidden_alerts_are_notices_not_blockers() {
+        use only3d_bambu::HmsError;
+        let hms = [HmsError::new(0x0500_0600, 0x0002_0014), HmsError::new(0x0500_0400, 0x0001_0056)];
+        assert_eq!((hms[0].severity.as_str(), hms[1].severity.as_str()), ("serious", "fatal"));
+        // with Bambu's list, and on a computer without it (the codes only3d knows are hidden)
+        for db in [h2d_codes(), only3d_bambu::hms::Db::default()] {
+            let (stops, notices) = alert_gate(&hms, &db, Some("094"), &[], Some("H2D"));
+            assert!(stops.is_empty(), "{stops:?}");
+            assert_eq!(notices.len(), 2, "{notices:?}");
+            assert!(notices[0].starts_with("0500_0600_0002_0014 (serious, hidden by Bambu, doesn't stop this print)"), "{}", notices[0]);
+            assert!(notices[0].contains("live-view camera is down; printing still works; a printer restart brings the camera back"), "{}", notices[0]);
+            assert!(notices[1].starts_with("0500_0400_0001_0056 (fatal, hidden by Bambu"), "{}", notices[1]);
+            for n in &notices {
+                assert!(!n.contains("clear it on the printer's screen") && !n.contains("wiki") && !n.contains("e.bambulab.com"), "{n}");
+            }
+        }
+    }
+
+    /// An alert the screen shows still stops the start. One without any description stops it
+    /// too, until the user says to print despite it; the refused-commands alert always does.
+    #[test]
+    fn other_serious_alerts_still_stop_a_print() {
+        use only3d_bambu::HmsError;
+        let db = h2d_codes();
+        let gate = |h: &[HmsError], waived: &[&str]| alert_gate(h, &db, Some("094"), &waived.iter().map(|w| w.to_string()).collect::<Vec<_>>(), Some("H2D"));
+        let described = HmsError::new(0x0300_0100, 0x0001_0007);
+        let (stops, notices) = gate(std::slice::from_ref(&described), &[]);
+        assert!(notices.is_empty() && stops.len() == 1 && stops[0].contains("The nozzle temperature is abnormal. Fix it and clear it on the printer's screen"), "{stops:?}");
+        assert!(!ignorable(&described, &db, Some("094")), "an alert the screen shows is cleared there");
+        // the user's waiver is for alerts without a description only
+        assert_eq!(gate(std::slice::from_ref(&described), &["0300_0100_0001_0007"]).0.len(), 1);
+        let unlisted = HmsError::new(0x0500_0400, 0x0002_0099);
+        let (stops, _) = gate(std::slice::from_ref(&unlisted), &[]);
+        assert!(stops.len() == 1 && stops[0].contains("ignore_for_print") && !stops[0].contains("Fix it and clear it on the printer's screen, then"), "{stops:?}");
+        assert!(ignorable(&unlisted, &db, Some("094")));
+        let (stops, notices) = gate(std::slice::from_ref(&unlisted), &["0500_0400_0002_0099"]);
+        assert!(stops.is_empty() && notices.len() == 1 && notices[0].contains("ignored for this print as the user approved"), "{stops:?} {notices:?}");
+        // hidden ones need no waiver, and common ones never stopped it
+        assert!(!ignorable(&HmsError::new(0x0500_0600, 0x0002_0014), &db, Some("094")));
+        assert!(!ignorable(&HmsError::new(0x0500_0200, 0x0003_000A), &db, Some("094")));
+        let (attr, code) = (u32::from_str_radix(&SIGNED_COMMANDS_HMS.replace('_', "")[..8], 16).unwrap(), u32::from_str_radix(&SIGNED_COMMANDS_HMS.replace('_', "")[8..], 16).unwrap());
+        let signed = HmsError::new(attr, code);
+        let (stops, _) = gate(std::slice::from_ref(&signed), &[SIGNED_COMMANDS_HMS]);
+        assert!(stops.len() == 1 && stops[0].contains("refuses print starts"), "{stops:?}");
+        assert!(!ignorable(&signed, &db, Some("094")));
+    }
+
+    #[test]
+    fn camera_codes_name_their_camera() {
+        assert_eq!(camera_of("0500_0600_0002_0014"), Some("Live View"));
+        assert_eq!(camera_of("0500060000020031"), Some("toolhead"));
+        assert_eq!(camera_of("0500_0600_0002_0022"), Some("nozzle"));
+        assert_eq!(camera_of("0500_0600_0002_0003"), Some("BirdsEye"));
+        // not cameras: a fifth digit Bambu doesn't name, the storage codes, other families
+        assert_eq!(camera_of("0500_0600_0002_0015"), None);
+        assert_eq!(camera_of("0500_0600_0002_0072"), None);
+        assert_eq!(camera_of("0500_0600_0002_00A1"), None);
+        assert_eq!(camera_of("0500_0400_0001_0056"), None);
+        assert_eq!(camera_of("0C00_0100_0002_001A"), None);
+        let c = describe_code(&h2d_codes(), "0500_0400_0001_0056", Some("094"));
+        assert!(c.hidden && c.text.starts_with("Bambu hides this alert") && c.text.ends_with("It is a fatal alert from the mainboard."), "{}", c.text);
+    }
+
+    /// F-56: no camera picture while the printer reports its live-view camera down says that,
+    /// not "turn on LAN Only Liveview".
+    #[test]
+    fn a_failed_camera_grab_names_the_live_view_alert() {
+        use only3d_bambu::HmsError;
+        let closed = || ToolError::new("camera_unavailable", "camera stream closed", "On the H2D, turn on Settings → Network → \"LAN Only Liveview\"");
+        let e = camera_error(closed(), &[HmsError::new(0x0500_0200, 0x0003_000A), HmsError::new(0x0500_0600, 0x0002_0014)]);
+        assert_eq!(e.code, "camera_service_down");
+        assert!(e.message.contains("live-view service is down (alert 0500_0600_0002_0014") && e.message.contains("camera stream closed"), "{e:?}");
+        assert!(e.hint.contains("restart the printer") && !e.hint.contains("LAN Only Liveview"), "{e:?}");
+        // another camera's alert, or none: the error as it was
+        let e = camera_error(closed(), &[HmsError::new(0x0500_0600, 0x0002_0031)]);
+        assert_eq!((e.code.as_str(), e.message.as_str()), ("camera_unavailable", "camera stream closed"));
     }
 
     /// F-28: an alert already standing doesn't end a wait; a new one, or a new print error, does.

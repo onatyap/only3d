@@ -35,6 +35,8 @@ sha2 = "0.10"
 md-5 = "0.10"
 base64 = "0.22"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# downloads Bambu's HMS code lists (only3d-bambu/src/hms.rs), with the same rustls and ring as the printer link
+ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 i_overlay = "4"
 boolmesh = "0.2.2"
 rusqlite = { version = "0.37", features = ["bundled"] }

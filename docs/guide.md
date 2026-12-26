@@ -236,6 +236,10 @@ The server speaks MCP 2025-06-18 over stdio and covers:
 
 **Agents can handle printer alerts.**
 - `printer_alert` lists the current alerts with Bambu's text and the actions Bambu Studio offers for each. The action table is read from your Bambu Studio installation, per printer model.
+- The texts come from Bambu's code list for your printer's model. only3d downloads it from Bambu (`e.bambulab.com`, the list Bambu Studio and Handy use) when a printer connects, at most once a day, into `~/.only3d/hms/`, and also reads the lists Bambu Studio left on this computer. The request carries the model part of the serial ("094" for an H2D) and nothing else. `ONLY3D_HMS_URL=off` turns the download off.
+- Bambu lists some codes with an empty text. For those, and for codes it doesn't list, the alert says so and gives what there is: the severity and module the code itself carries, Bambu's texts for the nearest codes of the same part of the printer, and Bambu's page for the code.
+- Alerts that Bambu hides (listed with an empty text, so the printer's screen and Bambu Studio show nothing) don't stop a print: the preflight lists them as notices. `0500_0600_0002_0014` is the live-view camera being down: printing still works, and a printer restart brings the camera back. While it is active, `printer_camera` says the live-view service is down and the preflight has no plate photo.
+- A fatal or serious alert that only3d has no description for stops a print. If the printer's screen shows nothing to clear, `printer_alert` with `ignore_for_print` (or the button on the alert in the Printer panel) starts the next print despite it. An agent needs your approval for that; it holds for one print, for an hour.
 - With your approval it performs one of those actions: resume, stop, ignore and resume, don't remind, OK, or AMS done/retry/abort. The commands match what Bambu Studio sends.
 - `printer_nozzle` switches the active nozzle.
 - `printer_ams` load and unload use Bambu Studio's addressing for AMS slots, AMS-HT units and both external holders. These payloads were checked against bambuddy.
@@ -315,7 +319,8 @@ on 15 Nov 2026:
 Printer tools:
 
 * **Read:** `printer_status`, `printer_raw` (everything the printer reports), `printer_files`,
-  `printer_camera` (JPEG snapshot), `printer_wait`.
+  `printer_camera` (JPEG snapshot), `printer_wait`. `printer_status` with `reach: true` says which ports
+  answer, directly and through the remote route.
 * **Write:** `printer_set` (speed profile, light, bed and nozzle temperatures, fans),
   `printer_ams` (slot info, load and unload), `printer_file` (download, delete),
   `printer_control` (pause, resume, stop), `printer_skip_objects`, and `print`.
@@ -340,6 +345,9 @@ Setup:
 2. Run `only3d call printer_add '{"name":"h2d","host":"192.168.x.x","serial":"…","access_code":"…"}'`.
    The config is stored in `~/.only3d/printers.json` with mode 600. The TLS certificate is
    pinned on first connect.
+   To reach the printer when you're away from its network, see
+   [remote access](remote-access.md): a VPN that routes to it, or a remote route
+   (`printer_add` with `via`); `printer_status` with `reach: true` shows which of its ports answer.
 3. Use `printer_status` to see temperatures for both nozzles, the AMS trays and progress. Each
    AMS unit also reports its model, humidity, temperature and drying (filament, temperature,
    time left, or why it can't dry now), and what the AMS is doing (reading RFID, changing
@@ -385,6 +393,10 @@ Setup:
   `fillet_top`/`fillet_bottom`.
 * `hull` gives soft blends; `import` takes stl, obj, 3mf, step, or scad (scad needs OpenSCAD installed;
   its customizer variables are set with `set_params {object}`). `export` also writes `.scad`.
+* `generate {tool: "vase", params: {height: 180}}` runs a generator (a vase, a lamp, or your own
+  CadQuery or build123d script by `path`) and adds its results; `set_params {object}` runs it again.
+  The user adds each generator once (`generators {action: "add"}`). A GitHub link works too:
+  `generators {action: "repo", url}` fetches it at one commit and lists what runs. See `generators/README.md`.
 
 ## Status
 

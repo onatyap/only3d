@@ -91,7 +91,14 @@ fn an_agent_can_model_check_slice_and_look() {
     // `printer_ams` actions (`dry`, `stop_drying`) rather than a tool of its own (~340 chars).
     // 61.5k: `update` (a newer only3d, and installing it) and `printer_lan_mode` (the steps that
     // let a Bambu printer take only3d's prints, per model), kept to ~1k between them.
-    assert!(size < 61_500, "tools/list grew to {size} chars (~{} tokens)", size / 4);
+    // 61.6k: `printer_alert`'s ignore_for_print and its `code` (~100 chars). 62.1k: a printer's
+    // remote route, as fields of `printer_add` (`via`) and `printer_status` (`reach`) rather
+    // than tools of their own (~270 chars). 62.8k: `approvals` (see and withdraw a request that
+    // waits for the user), ~700 chars. It is a tool of its own because it must be callable
+    // while the gated call still waits. 65k: generators, as two tools (`generators` to list,
+    // add, remove, and take a GitHub link with `repo` and `guide`; `generate` to run) plus
+    // `vars` on import_file, ~2.4k.
+    assert!(size < 65_000, "tools/list grew to {size} chars (~{} tokens)", size / 4);
     let find = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap_or_else(|| panic!("tool {n}"));
     assert_eq!(find("describe")["annotations"]["readOnlyHint"], true);
     assert!(find("add_object")["inputSchema"]["$defs"].get("Node").is_some());
@@ -156,6 +163,10 @@ fn an_agent_can_model_check_slice_and_look() {
     let pg = s.request("prompts/get", json!({"name": "design_part", "arguments": {"what": "a 30 mm hex pen cup"}}));
     let msg = pg["result"]["messages"][0]["content"]["text"].as_str().unwrap();
     assert!(msg.contains("a 30 mm hex pen cup") && msg.contains("set_params"), "{msg}");
+    // a pasted GitHub link: the same guide reaches every agent, as a prompt and in the instructions
+    let pg = s.request("prompts/get", json!({"name": "add_from_link", "arguments": {"url": "https://github.com/owner/repo"}}));
+    let msg = pg["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(msg.contains("https://github.com/owner/repo") && msg.contains("\"action\": \"repo\"") && msg.contains("import_file"), "{msg}");
     let missing = s.request("prompts/get", json!({"name": "design_part", "arguments": {}}));
     assert!(missing.get("error").is_some(), "{missing}");
 

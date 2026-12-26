@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::config::PrinterConfig;
 use crate::error::{is_timeout, Error, Result};
 use crate::mqtt::codec::{Connect, ConnectReturnCode, Packet, Publish, QoS};
-use crate::tls::{map_tls_io_error, server_name, tcp_connect, TlsSetup, TlsStream};
+use crate::tls::{map_tls_io_error, server_name, TlsSetup, TlsStream};
 
 pub(crate) struct SessionParams<'a> {
     pub cfg: &'a PrinterConfig,
@@ -32,7 +32,7 @@ impl MqttSession {
     /// Returns the session and any PUBLISH that raced ahead of the SUBACK.
     pub(crate) fn establish(p: &SessionParams<'_>) -> Result<(MqttSession, Vec<Publish>)> {
         let host = p.cfg.host_trimmed();
-        let sock = tcp_connect(host, p.port, p.timeout)?;
+        let (sock, _) = crate::route::dial(p.cfg, p.port, p.timeout)?;
         let stream = TlsStream::handshake(
             sock,
             p.tls.config.clone(),

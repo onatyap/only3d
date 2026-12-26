@@ -26,8 +26,10 @@ the user's own API key or model server, is described under Busts):
    OpenSCAD customizer files work today; CadQuery and build123d scripts are next. This is the
    largest pool and the easiest for an agent to drive.
 2. **A page in the browser.** The tool opens in the user's browser with the location or settings
-   prefilled where it has share links, and only3d watches a folder (Downloads) and offers to
-   import the file that appears. Works with every web tool, with no change on their side.
+   prefilled where it has share links. The user then brings the file they download in
+   themselves: by dragging it into only3d, with Import, or by giving its path to an agent
+   (`import_file`). only3d does not watch any folder. Works with every web tool, with no change
+   on their side.
 3. **A local copy of a web tool.** only3d fetches the tool's static build at a pinned version,
    serves it from its own process and adds a "Send to only3d" button that hands the export to
    the import path. For agents, only3d drives that same page in the Chrome or Edge already

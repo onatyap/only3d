@@ -84,6 +84,8 @@ pub(crate) fn map_overrides(ov: &std::collections::BTreeMap<String, Value>, proc
             ("first_layer_width", Some(x)) => set_all(process, "initial_layer_line_width", &x.to_string()),
             ("infill_angle", Some(x)) => set_all(process, "infill_direction", &x.to_string()),
             ("infill_wall_overlap", Some(x)) => set_all(process, "infill_wall_overlap", &format!("{}%", (x * 100.0).round())),
+            ("avoid_crossing_walls", _) => set_all(process, "reduce_crossing_wall", if v.as_bool().unwrap_or(f.unwrap_or(0.0) != 0.0) { "1" } else { "0" }),
+            ("max_travel_detour", Some(x)) => set_all(process, "max_travel_detour_distance", &x.max(0.0).to_string()),
             ("seam", _) => set_all(process, "seam_position", if v.as_str() == Some("nearest") { "nearest" } else { "back" }),
             ("wall_order", _) => set_all(process, "wall_sequence", if v.as_str() == Some("outer_inner") { "outer wall/inner wall" } else { "inner wall/outer wall" }),
             ("brim_gap", Some(x)) => set_all(process, "brim_object_gap", &x.to_string()),

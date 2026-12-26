@@ -361,9 +361,10 @@ impl<'a> Emitter<'a> {
             self.z = z;
         }
     }
-    /// Travel to `to`. Short hops inside infill skip retraction.
-    fn travel(&mut self, to: P, layer_z: f64, may_skip_retract: bool) {
-        let d = dist([self.x, self.y], to);
+    /// Travel to `to`, by way of `via` (a detour along a wall). Short hops inside infill skip
+    /// retraction.
+    fn travel(&mut self, via: &[P], to: P, layer_z: f64, may_skip_retract: bool) {
+        let d = travel_len([self.x, self.y], via, to);
         if d < 1e-4 {
             return;
         }
@@ -378,7 +379,13 @@ impl<'a> Emitter<'a> {
         let v = self.s.travel_speed;
         let t = move_time(d, v, acc(self.s, self.move_accel), 0.0, 0.0);
         let o = self.s.dialect.origin;
-        self.timed(format!("G1 X{} Y{} F{}", f3(to[0] + o[0]), f3(to[1] + o[1]), (v * 60.0).round()), t);
+        for (i, p) in via.iter().enumerate() {
+            let feed = if i == 0 { format!(" F{}", (v * 60.0).round()) } else { String::new() };
+            self.raw(format!("G1 X{} Y{}{feed}", f3(p[0] + o[0]), f3(p[1] + o[1])));
+            self.moves += 1;
+        }
+        let feed = if via.is_empty() { format!(" F{}", (v * 60.0).round()) } else { String::new() };
+        self.timed(format!("G1 X{} Y{}{feed}", f3(to[0] + o[0]), f3(to[1] + o[1])), t);
         // the modal feed rate is now the travel speed: the next extrusion must restate its own
         self.feed = (v * 60.0).round();
         self.x = to[0];
@@ -542,17 +549,28 @@ fn travel_accel(s: &SliceSettings, li: usize, to: Feature, d: f64) -> f64 {
     }
 }
 
+/// Length of the travel from `from` through `via` to `to`.
+fn travel_len(from: P, via: &[P], to: P) -> f64 {
+    let mut a = from;
+    let mut d = 0.0;
+    for &b in via.iter().chain([&to]) {
+        d += dist(a, b);
+        a = b;
+    }
+    d
+}
+
 /// (extrusion time, travel/other time) of a layer at planned speeds, with the same motion
 /// model as the final estimate.
 fn layer_time_estimate(l: &LayerPlan, s: &SliceSettings, scale: f64) -> (f64, f64) {
     let (mut te, mut tt) = (0.0, 0.0);
     let mut cur: Option<P> = None;
-    for p in &l.paths {
+    for (pi, p) in l.paths.iter().enumerate() {
         if p.pts.len() < 2 {
             continue;
         }
         if let Some(c) = cur {
-            let d = dist(c, p.start());
+            let d = travel_len(c, l.travels.get(pi).map_or(&[], |v| v.as_slice()), p.start());
             tt += move_time(d, s.travel_speed, acc(s, travel_accel(s, l.index, p.feature, d)), 0.0, 0.0);
             if d > s.retract_min_travel {
                 tt += 2.0 * s.retract_length / s.retract_speed;
@@ -730,13 +748,17 @@ pub fn emit(layers: &[LayerPlan], job: &JobInfo, hooks: &dyn MachineHooks) -> Re
 
         let mut cur_feature: Option<Feature> = None;
         let mut first_move = true;
-        for p in &layer.paths {
+        for (pi, p) in layer.paths.iter().enumerate() {
             if p.pts.len() < 2 {
                 continue;
             }
+            // the planned detour to this path; after a filament change the nozzle comes from
+            // somewhere else and goes straight
+            let mut via: &[P] = layer.travels.get(pi).map_or(&[], |v| v.as_slice());
             // another filament: the machine's change sequence, then the new filament's settings
             let f = job.filament_of(p.object);
             if multi && f != cur_f {
+                via = &[];
                 em.retract();
                 count += 1;
                 let (from_e, to_e) = (ext_of(cur_f), ext_of(f));
@@ -792,14 +814,14 @@ pub fn emit(layers: &[LayerPlan], job: &JobInfo, hooks: &dyn MachineHooks) -> Re
                     em.timed(format!("G1 Z{}", f3(zt)), 0.05);
                     em.z = zt;
                 }
-                em.set_accel(travel_accel(em.s, li, p.feature, dist([em.x, em.y], p.start())), true);
-                em.travel(p.start(), layer.z, false);
+                em.set_accel(travel_accel(em.s, li, p.feature, travel_len([em.x, em.y], via, p.start())), true);
+                em.travel(via, p.start(), layer.z, false);
                 em.z_to(layer.z);
                 first_move = false;
             } else {
-                em.set_accel(travel_accel(em.s, li, p.feature, dist([em.x, em.y], p.start())), true);
+                em.set_accel(travel_accel(em.s, li, p.feature, travel_len([em.x, em.y], via, p.start())), true);
                 let infill_hop = matches!(p.feature, Feature::SparseInfill | Feature::SolidInfill) && cur_feature == Some(p.feature);
-                em.travel(p.start(), layer.z, infill_hop);
+                em.travel(via, p.start(), layer.z, infill_hop);
             }
             em.unretract();
             if cur_feature != Some(p.feature) {

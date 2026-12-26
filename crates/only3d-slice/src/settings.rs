@@ -286,6 +286,12 @@ pub struct SliceSettings {
     pub retract_min_travel: f64,
     pub z_hop: f64,
     pub wipe_distance: f64,
+    /// Travel around holes and notches along their walls instead of across them (Bambu Studio's
+    /// `reduce_crossing_wall`).
+    pub avoid_crossing_walls: bool,
+    /// The most a detour may add to a travel, mm; a longer one goes straight. 0 = no limit
+    /// (Bambu Studio's `max_travel_detour_distance`).
+    pub max_travel_detour: f64,
 
     /// 0 = left nozzle, 1 = right nozzle (H2D).
     pub extruder: u32,
@@ -384,6 +390,8 @@ impl Default for SliceSettings {
             retract_min_travel: 1.0,
             z_hop: 0.4,
             wipe_distance: 1.0,
+            avoid_crossing_walls: false,
+            max_travel_detour: 0.0,
             extruder: 1,
         }
     }
@@ -451,6 +459,8 @@ pub fn bambu_alias(key: &str) -> Option<&'static str> {
         "enable_support" | "support_enable" => "support",
         "support_threshold_angle" => "support_angle",
         "seam_position" => "seam",
+        "reduce_crossing_wall" | "avoid_crossing_perimeters" => "avoid_crossing_walls (true/false)",
+        "max_travel_detour_distance" => "max_travel_detour (mm; 0 = no limit)",
         "wall_generator_type" => "wall_generator",
         "ironing_type" => "ironing (true/false)",
         "initial_layer_print_height" => "first_layer_height",
@@ -661,6 +671,8 @@ pub fn catalog() -> Vec<SettingInfo> {
         s("retract_min_travel", "Minimum travel for retraction", "retraction", "number", "mm", 0.0, 10.0, 0.5, "", true),
         s("z_hop", "Z hop", "retraction", "number", "mm", 0.0, 2.0, 0.05, "Lift the nozzle on travel to avoid scuffing tops.", false),
         s("wipe_distance", "Wipe distance", "retraction", "number", "mm", 0.0, 5.0, 0.1, "", true),
+        b("avoid_crossing_walls", "Avoid crossing walls", "retraction", "Travel around holes and notches along their walls instead of across them, so a hollow part gets fewer strings inside (PETG, TPU). Travels get longer.", false),
+        s("max_travel_detour", "Maximum travel detour", "retraction", "number", "mm", 0.0, 1000.0, 5.0, "With avoid_crossing_walls: a detour that adds more than this goes straight across instead. 0 = no limit.", true),
         s("flow_ratio", "Flow ratio", "filament", "number", "", 0.8, 1.2, 0.005, "Extrusion multiplier from flow calibration.", false),
         s("max_volumetric_speed", "Max volumetric speed", "filament", "number", "mm³/s", 1.0, 60.0, 0.5, "Caps speed so the hotend can melt enough filament.", true),
         s("filament_density", "Density", "filament", "number", "g/cm³", 0.8, 2.0, 0.01, "Used for grams and cost.", true),

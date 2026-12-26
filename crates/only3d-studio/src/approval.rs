@@ -3,16 +3,28 @@
 //! Some calls start or stop machine motion or destroy data on the printer: starting a print,
 //! stopping one, skipping objects, deleting printer files, loading/unloading filament, heating
 //! the nozzle or bed (even on an idle printer), drying filament in an AMS, changing heat or fans
-//! mid-print. Turning a heater off or stopping drying needs no approval. When an *agent* makes one of these calls (over MCP or the live socket),
+//! mid-print, and adding a generator (third-party code that then runs on this computer). Turning a heater off or stopping drying needs no approval. When an *agent* makes one of these calls (over MCP or the live socket),
 //! the user is asked: in the only3d window when one is open, otherwise through the agent's
 //! own app (MCP elicitation). An agent passing `confirm: true` is not enough on its own: it only
 //! asks for the action; the user's answer decides it.
 //!
 //! [`gated_call`] holds no lock while it waits, so the window stays responsive.
+//!
+//! A request can be taken back before the user answers ([`Board`]): the agent cancels its call
+//! or goes away, or any agent calls the `approvals` tool. The dialog closes, nothing is done and
+//! the waiting call ends with `approval_withdrawn`. Nothing here can answer a request for the
+//! user: a withdrawal only ever makes less happen.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::tools::{ImageOut, ToolError, ToolOutput};
+use crate::tools::{def, ImageOut, Registry, ToolError, ToolOutput};
+use crate::Studio;
 
 /// What the user is asked to approve.
 #[derive(Clone, Debug)]
@@ -26,6 +38,21 @@ pub struct ApprovalRequest {
     pub details: String,
     /// The camera picture of the plate, when the preflight took one.
     pub images: Vec<ImageOut>,
+    /// Its number on the session's [`Board`] (0 until it is put there).
+    pub id: u64,
+    /// Set when the request is taken back: whoever shows it stops asking.
+    pub withdrawal: Withdrawal,
+}
+
+/// Whether a request was taken back before the user answered. Shared between the [`Board`] and
+/// whoever is showing the request.
+#[derive(Clone, Debug, Default)]
+pub struct Withdrawal(Arc<AtomicBool>);
+
+impl Withdrawal {
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 /// How long a request waits for the user's answer before it is denied. 5 minutes let a stop
@@ -45,6 +72,273 @@ pub enum Decision {
     TimedOut,
     /// There is no way to ask the user here (no window, client cannot elicit).
     Unavailable,
+    /// Taken back before the user answered (see [`Board`]).
+    Withdrawn,
+}
+
+/// The requests of one session that wait for the user's answer, so they can be listed and taken
+/// back. Cheap to clone: every clone is the same board.
+#[derive(Clone, Default)]
+pub struct Board(Arc<Mutex<BoardState>>);
+
+#[derive(Default)]
+struct BoardState {
+    next_id: u64,
+    waiting: Vec<Waiting>,
+    /// Withdrawals that arrived before their request was shown (its preflight was still
+    /// running): (connection, call id, reason).
+    early: Vec<(u64, Value, String)>,
+    /// Connections that closed while their calls were still queued or running.
+    gone: Vec<(u64, String)>,
+}
+
+struct Waiting {
+    id: u64,
+    /// The live connection and call it came on; `None` for a request made in this process.
+    from: Option<(u64, Value)>,
+    requester: String,
+    tool: String,
+    title: String,
+    since: Instant,
+    withdrawal: Withdrawal,
+    /// Why it was withdrawn; `None` while it still waits.
+    reason: Option<String>,
+}
+
+/// A waiting request, as `approvals` lists it.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Open {
+    pub id: u64,
+    pub requester: String,
+    pub tool: String,
+    pub title: String,
+    pub waiting_s: u64,
+}
+
+/// Which waiting requests to withdraw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    /// The one with this id.
+    Id(u64),
+    /// The only one waiting; with several, the caller has to say which.
+    Only,
+    All,
+}
+
+/// Reasons come from other programs: one line, not too long.
+fn tidy(reason: &str) -> String {
+    let one: String = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    one.chars().take(200).collect()
+}
+
+impl Waiting {
+    fn open(&self) -> Open {
+        Open { id: self.id, requester: self.requester.clone(), tool: self.tool.clone(), title: self.title.clone(), waiting_s: self.since.elapsed().as_secs() }
+    }
+
+    fn withdraw(&mut self, reason: &str) {
+        if self.reason.is_none() {
+            self.reason = Some(tidy(reason));
+            self.withdrawal.0.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Board {
+    fn state(&self) -> MutexGuard<'_, BoardState> {
+        // a panic elsewhere must not leave a request that can't be taken back
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Put `req` on the board before the user is asked, and give it its id. `from` is the live
+    /// connection and call it came on. A request whose call was already taken back (or whose
+    /// connection is gone) starts withdrawn: check `req.withdrawal` before asking anyone.
+    pub fn open(&self, req: &mut ApprovalRequest, from: Option<(u64, &Value)>) -> u64 {
+        let mut st = self.state();
+        st.next_id += 1;
+        let id = st.next_id;
+        req.id = id;
+        req.withdrawal = Withdrawal::default();
+        let mut w = Waiting {
+            id,
+            from: from.map(|(c, call)| (c, call.clone())),
+            requester: req.requester.clone(),
+            tool: req.tool.clone(),
+            title: req.title.clone(),
+            since: Instant::now(),
+            withdrawal: req.withdrawal.clone(),
+            reason: None,
+        };
+        if let Some((conn, call)) = from {
+            let early = st.early.iter().find(|(c, k, _)| *c == conn && k == call).map(|(_, _, why)| why.clone());
+            let gone = st.gone.iter().find(|(c, _)| *c == conn).map(|(_, why)| why.clone());
+            if let Some(why) = early.or(gone) {
+                w.withdraw(&why);
+            }
+        }
+        st.waiting.push(w);
+        id
+    }
+
+    /// Take request `id` off the board once the asking is over. `Some(reason)` when it was
+    /// withdrawn: then it counts as withdrawn whatever answer was given in the same moment.
+    /// After this a withdrawal can no longer reach it.
+    pub fn close(&self, id: u64) -> Option<String> {
+        let mut st = self.state();
+        let i = st.waiting.iter().position(|w| w.id == id)?;
+        st.waiting.remove(i).reason
+    }
+
+    /// The requests still waiting for an answer, oldest first.
+    pub fn list(&self) -> Vec<Open> {
+        self.state().waiting.iter().filter(|w| w.reason.is_none()).map(Waiting::open).collect()
+    }
+
+    /// Take back waiting requests; returns the ones withdrawn (none when nothing waits).
+    pub fn withdraw(&self, which: Which, reason: &str) -> Result<Vec<Open>, ToolError> {
+        let mut st = self.state();
+        let open: Vec<Open> = st.waiting.iter().filter(|w| w.reason.is_none()).map(Waiting::open).collect();
+        let listing = || open.iter().map(|o| format!("- {}: {} (asked by {})", o.id, o.title, o.requester)).collect::<Vec<_>>().join("\n");
+        let ids: Vec<u64> = match which {
+            Which::All => open.iter().map(|o| o.id).collect(),
+            Which::Only if open.len() > 1 => {
+                return Err(ToolError::new(
+                    "approval_choice_needed",
+                    format!("{} approval requests are waiting, so it isn't clear which one to withdraw:\n{}", open.len(), listing()),
+                    "nothing was withdrawn; call again with the id of yours, or all: true to withdraw every one",
+                ));
+            }
+            Which::Only => open.iter().map(|o| o.id).collect(),
+            Which::Id(id) if open.iter().any(|o| o.id == id) => vec![id],
+            Which::Id(id) => {
+                let now = if open.is_empty() { "none is waiting".to_string() } else { format!("waiting now:\n{}", listing()) };
+                return Err(ToolError::new(
+                    "approval_not_found",
+                    format!("no approval request {id} is waiting; {now}"),
+                    "it was already answered, withdrawn or lapsed: the call that asked says which",
+                ));
+            }
+        };
+        for w in st.waiting.iter_mut().filter(|w| ids.contains(&w.id)) {
+            w.withdraw(reason);
+        }
+        Ok(open.into_iter().filter(|o| ids.contains(&o.id)).collect())
+    }
+
+    /// The agent on connection `conn` takes back its call `call`. When that call's request isn't
+    /// shown yet, the withdrawal is kept for it.
+    pub fn withdraw_call(&self, conn: u64, call: &Value, reason: &str) {
+        let mut st = self.state();
+        let mut found = false;
+        for w in st.waiting.iter_mut().filter(|w| w.from.as_ref().is_some_and(|(c, k)| *c == conn && k == call)) {
+            w.withdraw(reason);
+            found = true;
+        }
+        if !found {
+            st.early.push((conn, call.clone(), tidy(reason)));
+        }
+    }
+
+    /// Call `call` on `conn` has been answered: a withdrawal kept for it is dropped.
+    pub fn call_done(&self, conn: u64, call: &Value) {
+        self.state().early.retain(|(c, k, _)| !(*c == conn && k == call));
+    }
+
+    /// Connection `conn` closed: nobody waits for its answers any more, so what it asked for is
+    /// withdrawn, and so is whatever it still has queued.
+    pub fn conn_closed(&self, conn: u64, reason: &str) {
+        let mut st = self.state();
+        for w in st.waiting.iter_mut().filter(|w| w.from.as_ref().is_some_and(|(c, _)| *c == conn)) {
+            w.withdraw(reason);
+        }
+        st.gone.push((conn, tidy(reason)));
+    }
+
+    /// Everything queued on `conn` has been dealt with: forget it.
+    pub fn forget_conn(&self, conn: u64) {
+        let mut st = self.state();
+        st.early.retain(|(c, _, _)| *c != conn);
+        st.gone.retain(|(c, _)| *c != conn);
+    }
+}
+
+/// An `approval_withdrawn` error says why, when the board knows.
+pub fn with_reason(mut e: ToolError, reason: Option<&str>) -> ToolError {
+    if let (true, Some(why)) = (e.code == "approval_withdrawn", reason.filter(|r| !r.is_empty())) {
+        e.message.push_str(&format!(": {why}"));
+    }
+    e
+}
+
+#[derive(Deserialize, JsonSchema, Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalsAction {
+    #[default]
+    List,
+    Withdraw,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ApprovalsIn {
+    #[serde(default)]
+    pub action: ApprovalsAction,
+    /// Which to withdraw (from list); not needed when one waits.
+    #[serde(default)]
+    pub id: Option<u64>,
+    /// Withdraw every one.
+    #[serde(default)]
+    pub all: bool,
+    /// Why, in a few words.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+fn t_approvals(s: &mut Studio, i: ApprovalsIn) -> Result<ToolOutput, ToolError> {
+    let line = |o: &Open| format!("- {}: {} (asked by {}, waiting {} s)", o.id, o.title, o.requester, o.waiting_s);
+    match i.action {
+        ApprovalsAction::List => {
+            let open = s.approvals.list();
+            let text = if open.is_empty() {
+                "No approval request is waiting for the user.".to_string()
+            } else {
+                format!("Waiting for the user's answer:\n{}\nwithdraw takes one back; only the user can approve.", open.iter().map(line).collect::<Vec<_>>().join("\n"))
+            };
+            Ok(ToolOutput::text(text).with_data(json!({"waiting": open})))
+        }
+        ApprovalsAction::Withdraw => {
+            let which = match (i.id, i.all) {
+                (Some(id), _) => Which::Id(id),
+                (None, true) => Which::All,
+                (None, false) => Which::Only,
+            };
+            let by = match s.current_actor {
+                crate::tools::Actor::User => "the user",
+                _ => "an agent",
+            };
+            let reason = match i.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                Some(r) => format!("withdrawn by {by} ({r})"),
+                None => format!("withdrawn by {by}"),
+            };
+            let gone = s.approvals.withdraw(which, &reason)?;
+            let text = if gone.is_empty() {
+                "No approval request was waiting, so there was nothing to withdraw.".to_string()
+            } else {
+                format!("Withdrawn, so the user is no longer asked and nothing was done:\n{}", gone.iter().map(line).collect::<Vec<_>>().join("\n"))
+            };
+            Ok(ToolOutput::text(text).with_data(json!({"withdrawn": gone})))
+        }
+    }
+}
+
+pub fn register(r: &mut Registry) {
+    r.add(def::<ApprovalsIn>(
+        "approvals",
+        "Approval requests",
+        "Requests waiting for the user's approval. list (default), or withdraw one you no longer want: its dialog closes and nothing is done. Can't approve.",
+        false,
+        true,
+        t_approvals,
+    ));
 }
 
 /// The title of the approval a call needs, or `None` when it needs none.
@@ -72,8 +366,17 @@ pub fn gate(tool: &str, args: &Value) -> Option<String> {
             None if confirm => Some(format!("Change temperatures or fans during a running print{printer}")),
             None => None,
         },
+        "printer_alert" if s("action") == "ignore_for_print" => {
+            let code = args.get("code").and_then(Value::as_str).map(|c| format!(" {c}")).unwrap_or_else(|| "s without a description".into());
+            Some(format!("Start the next print despite the printer's alert{code}{printer}"))
+        }
         "printer_alert" if !matches!(s("action").as_str(), "" | "list") => Some(format!("Answer the printer's alert: {}{printer}", s("action"))),
         "printer_nozzle" => Some(format!("Switch to the {} nozzle{printer} (the toolhead moves)", s("side"))),
+        // a generator is third-party code that runs on the user's computer
+        "generators" if s("action") == "add" && confirm => {
+            let which = [args.get("tool"), args.get("path")].into_iter().flatten().find_map(Value::as_str).unwrap_or("?");
+            Some(format!("Add the generator '{which}' (it runs code on this computer)"))
+        }
         // replacing the app itself is the user's call
         "update" if args.get("install").and_then(Value::as_bool) == Some(true) => {
             Some(format!("Update only3d to {}", crate::update::known().map(|r| r.version).unwrap_or_else(|| "the newest version".into())))
@@ -169,11 +472,21 @@ pub fn prepare(tool: &str, args: &Value, requester: &str, call: &mut dyn FnMut(&
         let status = call("printer_status", json!({"name": args.get("name")})).map(|o| o.text).unwrap_or_default();
         let plan_text = pre.data.get("plan").and_then(Value::as_str).unwrap_or(&pre.text);
         (format!("{plan_text}\n\n{status}"), Vec::new())
+    } else if tool == "generators" {
+        // what it would fetch and run (and the script itself, when it isn't one of ours); a
+        // generator that is already added needs no second yes
+        let mut dry = args.clone();
+        dry["confirm"] = json!(false);
+        let pre = call("generators", dry)?;
+        match pre.data.get("plan").and_then(Value::as_str) {
+            Some(plan) => (plan.to_string(), Vec::new()),
+            None => return Ok(None),
+        }
     } else {
         let status = call("printer_status", json!({"name": args.get("name")})).map(|o| o.text).unwrap_or_else(|e| format!("(printer status unavailable: {})", e.message));
         (format!("{status}\n\nRequest: {tool} {}", serde_json::to_string(args).unwrap_or_default()), Vec::new())
     };
-    Ok(Some(ApprovalRequest { requester: requester.to_string(), tool: tool.to_string(), title, details, images }))
+    Ok(Some(ApprovalRequest { requester: requester.to_string(), tool: tool.to_string(), title, details, images, id: 0, withdrawal: Withdrawal::default() }))
 }
 
 /// A few lines on what a print job contains, from `describe`: the visible objects with their
@@ -228,7 +541,7 @@ pub fn finish(
         Decision::Approved => {
             note(&format!("approved for {requester}: {title}"), true);
             let mut a = args;
-            if matches!(tool, "print" | "printer_control" | "printer_skip_objects" | "printer_file" | "printer_set" | "printer_ams") {
+            if matches!(tool, "print" | "printer_control" | "printer_skip_objects" | "printer_file" | "printer_set" | "printer_ams" | "generators") {
                 a["confirm"] = json!(true);
             }
             let mut out = call(tool, a)?;
@@ -245,6 +558,14 @@ pub fn finish(
                 "approval_timeout",
                 format!("not done: nobody answered the approval request ({title}) within {}", wait_text()),
                 "tell the user it lapsed and ask whether they still want it; only then call again",
+            ))
+        }
+        Decision::Withdrawn => {
+            note(&format!("withdrawn before an answer (asked by {requester}): {title}"), false);
+            Err(ToolError::new(
+                "approval_withdrawn",
+                format!("not done: the approval request ({title}) was withdrawn before the user answered"),
+                "nothing was done and the user is no longer asked; call again only if they want it",
             ))
         }
         Decision::Unavailable => Err(ToolError::new(
@@ -296,6 +617,14 @@ mod tests {
         assert!(g(json!({"part_fan": 50})).is_none(), "fans on an idle printer are harmless");
         assert_eq!(g(json!({"part_fan": 50, "confirm": true})).as_deref(), Some("Change temperatures or fans during a running print"));
         assert_eq!(g(json!({"nozzle_temp": 0, "confirm": true})).as_deref(), Some("Change temperatures or fans during a running print"));
+    }
+
+    /// F-56: printing despite an alert is the user's call, and the request names the alert.
+    #[test]
+    fn ignoring_an_alert_for_a_print_asks_the_user() {
+        assert_eq!(gate("printer_alert", &json!({"action": "ignore_for_print", "code": "0500_0400_0002_0099", "name": "h2d"})).unwrap(), "Start the next print despite the printer's alert 0500_0400_0002_0099 on h2d");
+        assert_eq!(gate("printer_alert", &json!({"action": "ignore_for_print"})).unwrap(), "Start the next print despite the printer's alerts without a description");
+        assert!(gate("printer_alert", &json!({"action": "list"})).is_none() && gate("printer_alert", &json!({})).is_none());
     }
 
     #[test]
@@ -447,6 +776,149 @@ mod tests {
         // planned once without confirm, then sent once with it
         let confirms: Vec<&Value> = sent.iter().filter(|(t, _)| t == "printer_ams").map(|(_, a)| &a["confirm"]).collect();
         assert_eq!(confirms, vec![&json!(false), &json!(true)]);
+    }
+
+    fn request(title: &str) -> ApprovalRequest {
+        ApprovalRequest { requester: "claude-code".into(), tool: "print".into(), title: title.into(), details: String::new(), images: Vec::new(), id: 0, withdrawal: Withdrawal::default() }
+    }
+
+    #[test]
+    fn a_withdrawn_request_does_nothing_and_says_so() {
+        let mut sent = Vec::new();
+        let mut call = |t: &str, a: Value| {
+            sent.push((t.to_string(), a));
+            Ok(out("ok"))
+        };
+        let mut notes = Vec::new();
+        let r = gated_call("printer_control", json!({"action": "stop"}), "claude-code", &mut call, &mut |_| Decision::Withdrawn, &mut |s, ok| notes.push((s.to_string(), ok)));
+        let e = with_reason(r.unwrap_err(), Some("claude-code cancelled the call"));
+        assert_eq!(e.code, "approval_withdrawn");
+        assert!(e.message.starts_with("not done") && e.message.ends_with(": claude-code cancelled the call"), "{e:?}");
+        assert!(e.hint.contains("nothing was done"), "{e:?}");
+        // the stop itself was never sent
+        assert!(sent.iter().all(|(t, _)| t != "printer_control"), "{sent:?}");
+        assert_eq!(notes, vec![("withdrawn before an answer (asked by claude-code): Stop the running print (cannot be undone)".to_string(), false)]);
+        // other errors keep their message
+        assert_eq!(with_reason(ToolError::new("denied_by_user", "no", ""), Some("x")).message, "no");
+    }
+
+    #[test]
+    fn the_board_lists_what_waits_and_takes_requests_back() {
+        let b = Board::default();
+        assert!(b.list().is_empty());
+        assert!(b.withdraw(Which::Only, "x").unwrap().is_empty(), "nothing waiting is not an error");
+        let (mut one, mut two) = (request("Print 'tile'"), request("Stop the running print"));
+        let (a, c) = (b.open(&mut one, None), b.open(&mut two, None));
+        assert_eq!((one.id, two.id), (a, c));
+        assert_eq!(b.list().iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), vec!["Print 'tile'", "Stop the running print"]);
+        // with several waiting, nobody guesses which
+        let e = b.withdraw(Which::Only, "x").unwrap_err();
+        assert_eq!(e.code, "approval_choice_needed");
+        assert!(e.message.contains(&format!("- {a}: Print 'tile' (asked by claude-code)")), "{e:?}");
+        assert!(!one.withdrawal.is_set() && !two.withdrawal.is_set());
+        assert_eq!(b.withdraw(Which::Id(99), "x").unwrap_err().code, "approval_not_found");
+        // by id: that one only, and whoever shows it sees it at once
+        let gone = b.withdraw(Which::Id(a), "changed  my\nmind").unwrap();
+        assert_eq!(gone.iter().map(|o| o.id).collect::<Vec<_>>(), vec![a]);
+        assert!(one.withdrawal.is_set() && !two.withdrawal.is_set());
+        assert_eq!(b.list().len(), 1, "a withdrawn request no longer waits");
+        assert_eq!(b.withdraw(Which::Id(a), "again").unwrap_err().code, "approval_not_found", "withdrawn once");
+        // the asking ends: the reason comes back, on one line
+        assert_eq!(b.close(a).as_deref(), Some("changed my mind"));
+        // an answered request is closed without a reason, and can't be withdrawn afterwards
+        assert_eq!(b.close(c), None);
+        assert_eq!(b.withdraw(Which::Id(c), "late").unwrap_err().code, "approval_not_found");
+        assert!(!two.withdrawal.is_set());
+        // all: every one
+        let (mut x, mut y) = (request("a"), request("b"));
+        b.open(&mut x, None);
+        b.open(&mut y, None);
+        assert_eq!(b.withdraw(Which::All, "x").unwrap().len(), 2);
+        assert!(x.withdrawal.is_set() && y.withdrawal.is_set());
+    }
+
+    #[test]
+    fn a_call_withdraws_its_own_request_even_before_it_is_shown() {
+        let b = Board::default();
+        // shown: only the request of that call on that connection
+        let (mut mine, mut other) = (request("mine"), request("other"));
+        b.open(&mut mine, Some((1, &json!(7))));
+        b.open(&mut other, Some((2, &json!(7))));
+        b.withdraw_call(1, &json!(7), "cancelled");
+        assert!(mine.withdrawal.is_set() && !other.withdrawal.is_set());
+        // not shown yet (the preflight still runs): kept, so the user is never asked
+        b.withdraw_call(1, &json!(8), "cancelled early");
+        let mut late = request("late");
+        let id = b.open(&mut late, Some((1, &json!(8))));
+        assert!(late.withdrawal.is_set());
+        assert_eq!(b.close(id).as_deref(), Some("cancelled early"));
+        // once that call is answered, the kept withdrawal doesn't reach a later one
+        b.call_done(1, &json!(8));
+        let mut next = request("next");
+        b.open(&mut next, Some((1, &json!(8))));
+        assert!(!next.withdrawal.is_set());
+    }
+
+    #[test]
+    fn a_closed_connection_withdraws_what_it_asked_and_what_it_queued() {
+        let b = Board::default();
+        let (mut waiting, mut other) = (request("waiting"), request("other"));
+        b.open(&mut waiting, Some((1, &json!(1))));
+        b.open(&mut other, Some((2, &json!(1))));
+        b.conn_closed(1, "gone");
+        assert!(waiting.withdrawal.is_set() && !other.withdrawal.is_set());
+        let mut queued = request("queued");
+        b.open(&mut queued, Some((1, &json!(2))));
+        assert!(queued.withdrawal.is_set(), "nobody waits for its answer");
+        b.forget_conn(1);
+        let mut fresh = request("fresh");
+        b.open(&mut fresh, Some((1, &json!(3))));
+        assert!(!fresh.withdrawal.is_set());
+    }
+
+    #[test]
+    fn the_approvals_tool_lists_and_withdraws_but_never_approves() {
+        let mut s = Studio::new();
+        let r = s.call("approvals", json!({}), crate::tools::Actor::Agent).unwrap();
+        assert!(r.text.contains("No approval request is waiting"), "{}", r.text);
+        let r = s.call("approvals", json!({"action": "withdraw"}), crate::tools::Actor::Agent).unwrap();
+        assert!(r.text.contains("nothing to withdraw"), "{}", r.text);
+        let (mut one, mut two) = (request("Print 'tile'"), request("Heat the bed to 60 °C"));
+        let (a, b) = (s.approvals.open(&mut one, None), s.approvals.open(&mut two, None));
+        let r = s.call("approvals", json!({"action": "list"}), crate::tools::Actor::Agent).unwrap();
+        assert!(r.text.contains(&format!("- {a}: Print 'tile' (asked by claude-code")) && r.text.contains("only the user can approve"), "{}", r.text);
+        assert_eq!(r.data["waiting"].as_array().unwrap().len(), 2);
+        assert_eq!(s.call("approvals", json!({"action": "withdraw"}), crate::tools::Actor::Agent).unwrap_err().code, "approval_choice_needed");
+        let r = s.call("approvals", json!({"action": "withdraw", "id": b, "reason": "the user changed the plan"}), crate::tools::Actor::Agent).unwrap();
+        assert!(r.text.contains("nothing was done") && r.data["withdrawn"][0]["id"] == json!(b), "{}", r.text);
+        assert_eq!(s.approvals.close(b).as_deref(), Some("withdrawn by an agent (the user changed the plan)"));
+        assert!(!one.withdrawal.is_set());
+        // there is no action that answers for the user
+        assert_eq!(s.call("approvals", json!({"action": "approve", "id": a}), crate::tools::Actor::Agent).unwrap_err().code, "bad_input");
+        let r = s.call("approvals", json!({"action": "withdraw", "all": true}), crate::tools::Actor::Agent).unwrap();
+        assert_eq!(r.data["withdrawn"].as_array().unwrap().len(), 1);
+        assert!(one.withdrawal.is_set());
+    }
+
+    #[test]
+    fn adding_a_generator_needs_the_user_and_shows_what_would_run() {
+        assert!(gate("generators", &json!({"action": "add", "tool": "vase"})).is_none(), "asking what it would add is free");
+        assert!(gate("generators", &json!({"action": "add", "path": "x.py", "confirm": true})).unwrap().contains("'x.py'"));
+        assert!(gate("generate", &json!({"tool": "vase"})).is_none() && gate("generators", &json!({"action": "remove", "tool": "vase", "confirm": true})).is_none() && gate("generators", &json!({"confirm": true})).is_none());
+        let mut calls: Vec<Value> = Vec::new();
+        let mut call = |_: &str, a: Value| {
+            calls.push(a.clone());
+            Ok(if a["confirm"] == json!(true) { ToolOutput::text("Added 'Vase'") } else { ToolOutput::text("plan").with_data(json!({"plan": "Adding 'Vase' lets only3d run this script"})) })
+        };
+        let req = prepare("generators", &json!({"action": "add", "tool": "vase", "confirm": true}), "an agent", &mut call).unwrap().unwrap();
+        assert!(req.details.contains("lets only3d run this script"), "{}", req.details);
+        // the plan was read without confirm; denied, nothing more is called
+        let e = finish(&req, json!({"action": "add", "tool": "vase", "confirm": true}), Decision::Denied, &mut call, &mut |_, _| {}).unwrap_err();
+        assert_eq!(e.code, "denied_by_user");
+        assert_eq!(calls, vec![json!({"action": "add", "tool": "vase", "confirm": false})]);
+        // already added: there is no plan, so nobody is asked
+        let mut added = |_: &str, _: Value| Ok(ToolOutput::text("'Vase' is already added."));
+        assert!(prepare("generators", &json!({"action": "add", "tool": "vase", "confirm": true}), "an agent", &mut added).unwrap().is_none());
     }
 
     #[test]

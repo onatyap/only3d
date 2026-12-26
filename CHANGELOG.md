@@ -1,5 +1,57 @@
 # Changelog
 
+## Unreleased
+
+- **Texts for more printer alerts:** only3d now downloads Bambu's code list for a connected
+  printer's model (the list Bambu Studio and Handy use), at most once a day, so alerts have
+  their texts without Bambu Studio installed and as new as Bambu's. It sends the model part of
+  the serial and nothing else; `ONLY3D_HMS_URL=off` turns it off. A code Bambu leaves without
+  text (0500_0600_0002_0014, for one, is in every model's list with an empty one) no longer
+  reads "look it up": the alert says Bambu gives none, what the code itself tells (a serious
+  alert from the mainboard), what Bambu says of the nearest codes of the same part, and links
+  Bambu's page for it. `printer_alert` returns these as `described`, `related` and `url`.
+
+- **Hidden printer alerts no longer block a print (F-56):** after a print, the H2D can raise
+  `0500_0600_0002_0014`, which means its live-view camera service is down. Bambu hides it (its
+  code list has the code with an empty text), so the printer's screen shows nothing to clear,
+  and only3d refused to print until the printer was power-cycled. Alerts Bambu hides are now
+  notices in the preflight. They say that Bambu hides them, and camera alerts name their camera:
+  "the live-view camera is down; printing still works; a printer restart brings the camera
+  back". While that alert is active, `printer_camera` returns `camera_service_down` with that
+  advice, and the preflight skips the plate photo and says so.
+- **Print despite an alert without a description:** a fatal or serious alert that Bambu's list
+  doesn't have still stops a print, and `printer_alert` now offers `ignore_for_print` for it
+  (a button on the alert in the Printer panel). An agent needs your approval; it holds for one
+  print, started within an hour. Alerts with a description are still cleared on the printer.
+- **The live view stays on one camera connection (F-57):** the Printer panel's camera used to
+  open a new connection to the printer's RTSPS stream for every picture, about one every three
+  seconds, and that is suspected (not proven) of taking the H2D's live-view service down until
+  the printer is power-cycled. It now opens one connection, reads a picture a second from it,
+  and closes it properly (an RTSP teardown) when the Camera section is hidden and when only3d
+  quits. `printer_camera` and the print preflight's plate photo take their picture from that
+  connection while it is open instead of opening a second one. A connection is only cut
+  without a teardown when it hasn't closed four seconds after being asked. While the printer's
+  status says it isn't serving the live view (`ipcam.rtsp_url` is `disable`), only3d doesn't
+  connect to the camera and returns `camera_off`; `printer_status` data now has `rtsp_url`.
+- **Generators:** `generate` runs a parametric generator and adds what it makes as objects whose
+  values can be changed and run again (`set_params` with `object`, or the Parameters panel). Two
+  are built in, a vase and a two-part table lamp, and any CadQuery or build123d script works as
+  it is: its top-level assignments are the parameters and what it shows is the result, with
+  names and colours kept. Nothing ships with only3d: a pinned uv, Python and the pinned packages
+  are fetched into `~/.only3d/generators` the first time. A generator is third-party code, so the
+  user adds each one once (`generators` with `action: "add"`; an agent's request is shown for
+  approval with the script and what it fetches), and a changed script needs adding again.
+  `generators` also lists them and takes one out. The manifest format is in `generators/README.md`.
+- **A GitHub link as a generator:** paste a link to any agent that talks to only3d and it calls
+  `generators` with `action: "repo"`. only3d downloads the repository at one commit (nothing
+  runs), keeps it under `~/.only3d/generators/repos`, and lists what it can run: OpenSCAD files
+  (run straight away through OpenSCAD, with their customizer variables), CadQuery and build123d
+  scripts and generator manifests (added with the user's approval, which names the repository,
+  commit and licence). For another Python library the agent can send a short wrapper script; for
+  a web app or a model that needs a GPU it says so, and the user imports what they export. The
+  steps reach every agent the same way: the MCP instructions, the `add_from_link` prompt and
+  `generators` with `action: "guide"`. `generate` takes a `.scad` path too.
+
 ## 0.3.0 (2026-12-03)
 
 Gyroid infill and Arachne walls, updates in one step, printers that refuse only3d's commands

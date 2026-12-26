@@ -153,6 +153,26 @@ variables, each object a module, placed as on the plate. Shapes OpenSCAD has no 
 (Push/Pull steps, meshes from STEP or 3MF objects) go in as polyhedra, or STL files beside the
 .scad when big. The result names them.
 
+## Generators
+
+`generators` lists parametric generators: built-in ones (`vase`, `lamp`) and any CadQuery or
+build123d script by `path`. `generate {"tool": "vase", "params": {"height": 180}}` runs one and
+adds its results as objects (a lamp gives a base and a shade, each in its own colour). To change
+one, call `set_params` with `object` and the new values: it runs again, and the other results of
+that run change with it. Then check, slice and print as usual.
+
+A generator runs third-party code and fetches about 1 GB the first time, so the user adds each
+one once. `generate` on one that isn't added returns `generator_not_added`: tell the user what
+it is, then call `generators` with `action: "add"` and `confirm: true`, which shows them the request. Don't call
+it unasked, and don't retry a denial. A script that was edited needs adding again.
+
+When the user pastes a GitHub link to something to make, call `generators {"action": "repo",
+"url": "<link>"}`. It downloads the repository at one commit (nothing runs) and lists what
+only3d can run, with each file's `path`: an OpenSCAD file goes straight to `generate {"path":
+...}`, a CadQuery or build123d script is added first. When it lists nothing, `generators
+{"action": "guide"}` says what to do: write a short wrapper for a Python library, or tell the
+user only3d can't run it and import the file they export.
+
 ## Finding files
 
 `workspace` lists the user's workspace folder like a file explorer: folders, only3d projects,
@@ -180,6 +200,10 @@ Edits are undoable (`undo`). Every error has a `code` and a `hint`; follow the h
   nobody answered in 15 minutes and nothing was done: tell the user, and call again only if
   they still want it. `approval_required` means there is no only3d window to ask in, so ask
   the user to open one (`only3d`).
+- A request you no longer want (the user changed the plan while its dialog was up) is taken
+  back, never left for them to deny: cancelling the call withdraws it, and so does `approvals`
+  with `action: "withdraw"` (`approvals` alone lists what is waiting; with several, pass the
+  `id`). The dialog closes and the call ends with `approval_withdrawn`: nothing was done.
 - A start whose answer you didn't get (`approval_interrupted`, a closed connection) may have
   gone through: check `printer_status` before anything else, never call `print` again for it.
   `already_started` means the plate is printing or was sent minutes ago; follow that print.
@@ -225,11 +249,30 @@ offers for each. Typical examples:
 - spaghetti detected: resume or stop;
 - nozzle mismatch: resume (problem solved), or ignore and resume.
 
+An alert with `described: false` has no text from Bambu (its code list leaves some codes
+empty). Don't guess a meaning: pass on its severity and module, the `related` codes' texts as a
+hint only, and the `url` of Bambu's page, and ask the user what the printer's screen says.
+
+An alert with `hidden: true` is one Bambu lists with an empty text: the printer's screen and
+Bambu Studio show nothing for it, so don't send the user there to clear it. It doesn't stop a
+print; `print` lists it under `notices`. `0500_0600_0002_0014` means the live-view camera is
+down: printing still works, `printer_camera` fails with `camera_service_down` and the preflight
+has no plate photo (ask the user to check the plate), and a printer restart brings it back.
+
+A fatal or serious alert with no description at all stops `print`. If the printer's screen
+shows nothing to clear, `printer_alert {"action": "ignore_for_print"}` (optionally with `code`)
+asks the user to let the next print start despite it. It holds for one print, for an hour.
+
 Explain the alert, take a `printer_camera` photo, and propose the offered action. The user
 approves it.
 
 ## H2D facts
 
+- A printer that doesn't answer (`unreachable`): the user may be away from its network.
+  `printer_status {"reach": true}` shows which ports answer. A VPN that routes to the printer's address needs
+  no change; otherwise `printer_add {"name": ..., "via": "socks5://host:port"}` gives it a
+  remote route through a SOCKS5 proxy at home (docs/remote-access.md). Never change the user's
+  network or VPN settings without asking.
 - `printer_status` has an AMS section per unit: model (AMS 2 Pro...), humidity, temperature and
   `drying` (state, filament, °C, time left, or `blocked_by` reasons). A slot the AMS is reading
   shows "reading…". `ams_state.read_rfid_on_insert: false` means new Bambu spools aren't read
@@ -242,6 +285,9 @@ approves it.
   `printer_files {"timelapses": 3}` lists the videos with the newest 3 thumbnails, and `printer_file`
   downloads one to `save_to`.
 - The camera serves one viewer at a time, and a snapshot takes about 2–3 s. Don't hammer it.
+  While a window shows the live view, take pictures through that window's session: they come
+  from its open connection. `camera_off` means the printer says it isn't serving the live view
+  (LAN Only Liveview is off, or the service is down until the printer restarts).
 - After a job the printer can spend a few minutes purifying the chamber air while still
   RUNNING at 100%. The `printer_stage` event says so.
 

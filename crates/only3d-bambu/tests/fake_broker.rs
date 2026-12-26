@@ -404,3 +404,29 @@ fn commands_fail_fast_when_closed() {
     let err = client.send(&Command::PushAll).unwrap_err();
     assert_eq!(err.code(), "not_connected");
 }
+
+/// Status away from the printer's network: the MQTT connection goes through the remote route,
+/// and the route that worked is used again without waiting for the direct one.
+#[test]
+fn connects_through_the_remote_route() {
+    let cert = make_cert();
+    let broker = Broker::start(server_config(&cert, rustls::ALL_VERSIONS), Behavior::default());
+    let proxy = FakeSocks::start();
+    let mut cfg = PrinterConfig::new("broker.invalid", SERIAL, ACCESS_CODE);
+    cfg.cert_sha256 = Some(cert.sha256.clone());
+    cfg.via = Some(proxy.via());
+    let client = PrinterClient::connect_with(&cfg, broker.options()).unwrap();
+    assert!(client.is_connected());
+    assert_eq!(client.tls_fingerprint().as_deref(), Some(cert.sha256.as_str()), "the pinned certificate is still the printer's");
+    assert_eq!(proxy.targets.lock().unwrap().as_slice(), &[("broker.invalid".to_string(), broker.addr.port())]);
+    let (_, route) = only3d_bambu::route::dial(&cfg, broker.addr.port(), Duration::from_secs(5)).unwrap();
+    assert_eq!(route, only3d_bambu::Route::Proxy);
+
+    // a port on this computer for a program that can't use the proxy (ffmpeg, the camera)
+    let fwd = only3d_bambu::route::forward_local(&cfg, broker.addr.port(), Duration::from_secs(5)).unwrap();
+    let mut cfg2 = PrinterConfig::new("127.0.0.1", SERIAL, ACCESS_CODE);
+    cfg2.cert_sha256 = Some(cert.sha256.clone());
+    let mut opts = broker.options();
+    opts.port = fwd.addr.port();
+    assert!(PrinterClient::connect_with(&cfg2, opts).unwrap().is_connected());
+}

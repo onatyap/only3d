@@ -320,3 +320,38 @@ fn a_download_streams_with_progress_and_notices_a_short_file() {
     assert_eq!(ftp.size(path).unwrap(), 300_000);
     ftp.quit().unwrap();
 }
+
+/// Away from the printer's network its address doesn't answer; the remote route carries the
+/// control connection and every data connection, to the printer's own address.
+#[test]
+fn upload_and_list_through_the_remote_route() {
+    let cert = make_cert();
+    let server = FtpServer::start(server_config(&cert, &[&rustls::version::TLS12]));
+    let proxy = FakeSocks::start();
+    let mut cfg = PrinterConfig::new("printer.invalid", SERIAL, ACCESS_CODE);
+    cfg.cert_sha256 = Some(cert.sha256.clone());
+    cfg.via = Some(proxy.via());
+    let data = payload(50_000);
+    let res = only3d_bambu::upload_file_with(&cfg, &data, "away.gcode.3mf", None, server.opts()).unwrap();
+    assert_eq!(res.bytes, data.len() as u64);
+    let files = only3d_bambu::list_files_with(&cfg, server.opts()).unwrap();
+    assert_eq!(files[0].name, "away.gcode.3mf");
+    let st = server.state.lock().unwrap();
+    assert_eq!(st.files.get("/away.gcode.3mf"), Some(&data));
+    assert!(st.data_channels.iter().all(|r| *r), "every data channel resumed the TLS session");
+    let asked = proxy.targets.lock().unwrap();
+    assert!(asked.len() >= 4, "control and data connections all went through the proxy: {asked:?}");
+    assert!(asked.iter().all(|(h, _)| h == "printer.invalid"), "the proxy is asked for the printer's own address: {asked:?}");
+    assert!(asked.iter().any(|(_, p)| *p != server.addr.port()), "data ports too: {asked:?}");
+}
+
+#[test]
+fn a_dead_remote_route_says_so() {
+    let mut cfg = PrinterConfig::new("printer.invalid", SERIAL, ACCESS_CODE);
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    cfg.via = Some(format!("socks5://{dead}"));
+    let e = FtpsClient::connect_with(&cfg, FtpOptions { timeout: Duration::from_secs(2), ..Default::default() }).unwrap_err();
+    assert_eq!(e.code(), "unreachable");
+    let text = e.to_string();
+    assert!(text.contains("directly:") && text.contains("the proxy socks5://127.0.0.1:") && text.contains("doesn't answer"), "{text}");
+}

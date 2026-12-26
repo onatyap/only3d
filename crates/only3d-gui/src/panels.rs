@@ -1453,11 +1453,13 @@ impl App {
             });
         };
         let mut answer: Option<(String, String)> = None;
+        let mut ignore: Option<String> = None;
         if let Some(code) = d.pointer("/print_error/id").and_then(Value::as_str) {
             let a = find(code);
             card(ui, p.error, &mut |ui| {
                 head(ui, p.error, "needs an answer", code);
                 ui.add(egui::Label::new(RichText::new(a.and_then(|a| a["text"].as_str()).unwrap_or("The printer stopped with this error.")).size(12.0).color(p.text)).wrap());
+                undescribed_ui(ui, a);
                 match a.map(|a| a["actions"].as_array()) {
                     Some(Some(acts)) if !acts.is_empty() => {
                         ui.horizontal_wrapped(|ui| {
@@ -1492,15 +1494,35 @@ impl App {
                 Some(m) => format!("{severity} · {m}"),
                 None => severity.to_string(),
             };
+            let a = find(code);
             card(ui, col, &mut |ui| {
                 head(ui, col, &what, code);
-                ui.add(egui::Label::new(RichText::new(find(code).and_then(|a| a["text"].as_str()).unwrap_or("No description for this code here.")).size(12.0).color(p.text)).wrap());
+                ui.add(egui::Label::new(RichText::new(a.and_then(|a| a["text"].as_str()).unwrap_or("No description for this code here.")).size(12.0).color(p.text)).wrap());
+                undescribed_ui(ui, a);
+                // an alert without a description that stops the next print: the user can
+                // print despite it (`printer_alert` ignore_for_print)
+                if a.is_some_and(|a| a["ignored_for_print"] == json!(true)) {
+                    ui.label(muted("Ignored for the next print.").size(11.5));
+                } else if let Some(x) = a.and_then(|a| a["actions"].as_array()).and_then(|acts| acts.iter().find(|x| x["action"] == json!("ignore_for_print"))) {
+                    ui.label(muted("This stops the next print. If the printer's screen shows nothing to clear:").size(11.5));
+                    if ui.button(format!("{}…", x["label"].as_str().unwrap_or("Print despite this alert"))).on_hover_text("printer_alert ignore_for_print").clicked() {
+                        ignore = Some(code.to_string());
+                    }
+                }
             });
         }
         if d.get("sdcard").and_then(Value::as_bool) == Some(false) {
             card(ui, p.warning, &mut |ui| {
                 ui.horizontal(|ui| theme::chip(ui, "no storage", p.warning, theme::soft(p.warning)));
                 ui.add(egui::Label::new(RichText::new("The printer has no removable storage, so it can't take a print over the network. Put a USB flash drive in the H2D's top port (a microSD card on X1, P1 and A1).").size(12.0).color(p.text)).wrap());
+            });
+        }
+        if let Some(code) = ignore {
+            self.dialog = Some(Dialog::Confirm {
+                title: "Print despite this alert?".into(),
+                body: format!("The next print starts with alert {code} still active on the printer. only3d has no description for it, so check the printer's screen first. This holds for one print."),
+                tool: "printer_alert".into(),
+                args: json!({ "action": "ignore_for_print", "code": code }),
             });
         }
         match answer {
@@ -1920,4 +1942,23 @@ fn activity_text(e: &only3d_studio::JournalEntry, who: &str) -> String {
     }
     t.push_str(&format!("\nrevision {}", e.revision));
     t
+}
+
+/// Under an alert Bambu's code list has no text for: what Bambu says of the codes next to it
+/// (the same part of the printer), and its page for the code.
+fn undescribed_ui(ui: &mut Ui, alert: Option<&Value>) {
+    let Some(a) = alert else { return };
+    let related: Vec<&Value> = a["related"].as_array().into_iter().flatten().collect();
+    if !related.is_empty() {
+        ui.add_space(2.0);
+        ui.label(muted("Codes next to it that Bambu describes:").size(11.5));
+        for r in related {
+            ui.add(egui::Label::new(muted(format!("{}  {}", r["code"].as_str().unwrap_or(""), r["text"].as_str().unwrap_or(""))).size(11.5)).wrap());
+        }
+    }
+    if let Some(url) = a["url"].as_str() {
+        if ui.link(RichText::new("Bambu's page for this code").size(11.5).color(pal().accent)).on_hover_text(url).clicked() {
+            crate::os::open(url);
+        }
+    }
 }

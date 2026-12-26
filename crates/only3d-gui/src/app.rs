@@ -1006,6 +1006,8 @@ impl App {
                             title: name.map(|n| format!("Print '{n}' on h2d")).unwrap_or_else(|| "Start a print".into()),
                             details: format!("{what}Ready to print on 'h2d' (15 layers, ~6 min, 3.6 g):\n[x] G-code uses Bambu's own H2D start/end sequence\n[x] G-code check: 8651 extrusions inside the nozzle's reach\n[x] printability checks pass\n[x] printer state IDLE\n[x] nozzle: prints with the right nozzle, which tray 2 feeds\n[x] spool petg-7f7e83-1: 375 g left, job needs 3.6 g\n[x] tray 2: PETG 7F7E83FF (project expects PETG)"),
                             images: all,
+                            id: 0,
+                            withdrawal: Default::default(),
                         });
                     }
                     // the run form of ONLY3D_GUI_TOOL, filled with ONLY3D_GUI_TOOL_ARGS (JSON)
@@ -1027,14 +1029,19 @@ impl App {
                         app.printer_data = Some(json!({
                             "gcode_state": "PAUSE", "subtask_name": "keychains", "progress_percent": 42, "layer": 20, "total_layers": 47, "remaining_minutes": 38, "sdcard": false,
                             "print_error": {"code": 0x0700_8011u32, "id": "0700_8011"},
-                            "hms": [{"attr": 0, "code": 0, "id": "0700_2000_0002_0001", "severity": "common", "module": "ams"}],
+                            "hms": [{"attr": 0, "code": 0, "id": "0700_2000_0002_0001", "severity": "common", "module": "ams"}, {"attr": 0, "code": 0, "id": "0500_0600_0002_0014", "severity": "serious", "module": "mainboard"}],
                         }));
                         app.printer_status = Some(Ok("h2d: PAUSE".into()));
                         app.printer_alerts = Some((
-                            "0700_8011 0700_2000_0002_0001".into(),
+                            "0700_8011 0700_2000_0002_0001 0500_0600_0002_0014".into(),
                             vec![
                                 json!({"kind": "print_error", "code": "0700_8011", "text": "AMS A ran out of filament. Please insert a new filament into the same AMS slot.", "actions": [{"action": "resume", "label": "Filament loaded, resume"}, {"action": "stop", "label": "Stop printing"}]}),
                                 json!({"kind": "hms", "code": "0700_2000_0002_0001", "severity": "common", "module": "ams", "text": "AMS A Slot 1 filament has run out. Please insert a new filament."}),
+                                // a code Bambu lists without a text
+                                json!({"kind": "hms", "code": "0500_0600_0002_0014", "severity": "serious", "module": "mainboard", "described": false,
+                                    "text": "No description: Bambu's code list has this code with an empty text. It is a serious alert from the mainboard.",
+                                    "url": "https://e.bambulab.com/index.php?e=0500060000020014&d=094&s=device_hms&lang=en",
+                                    "related": [{"code": "0500_0600_0002_0013", "text": "A neighbouring code's text, as Bambu words it."}]}),
                             ],
                         ));
                         app.printer_polled = Some(Instant::now() + Duration::from_secs(3600));
@@ -1599,6 +1606,10 @@ impl App {
                         // a video may be gone
                         self.timelapses.stale();
                     }
+                    if d.tool == "printer_alert" {
+                        // what the alerts offer may have changed (ignored for the next print)
+                        self.printer_alerts = None;
+                    }
                     self.toast(o.text.lines().next().unwrap_or("Done").to_string(), false);
                 }
                 Err(e) => self.toast(tool_error_text(&d.tool, &e), true),
@@ -2073,7 +2084,7 @@ impl App {
     }
 
     pub fn import_dialog(&mut self) {
-        if let Some(ps) = rfd::FileDialog::new().set_title("Import model").add_filter("Models", &["stl", "3mf", "obj", "step", "stp", "scad"]).pick_files() {
+        if let Some(ps) = rfd::FileDialog::new().set_title("Import model").add_filter("Models", &["stl", "3mf", "obj", "step", "stp", "scad", "py"]).pick_files() {
             self.import_paths(ps);
         }
     }
@@ -4578,6 +4589,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        // close the printer's live view with a teardown before the process goes
+        only3d_studio::camera::close_live_view();
         if self.persist && self.cfg != self.cfg_saved {
             let _ = self.cfg.save();
         }

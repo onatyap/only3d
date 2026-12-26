@@ -149,6 +149,8 @@ pub fn watch_printer(log: Arc<EventLog>, printer: String, rx: std::sync::mpsc::R
             };
             match ev {
                 only3d_bambu::Event::StateChanged(st) => {
+                    // whether the printer serves its live view: the camera isn't tried while it doesn't
+                    crate::camera::note_rtsp_url(&printer, st.rtsp_url.as_deref());
                     if let Some(p) = &prev {
                         diff(&log, &printer, p, &st);
                         timing.observe(&printer, p, &st);
@@ -157,6 +159,7 @@ pub fn watch_printer(log: Arc<EventLog>, printer: String, rx: std::sync::mpsc::R
                     prev = Some(*st);
                 }
                 only3d_bambu::Event::Disconnected { message, will_reconnect, .. } => {
+                    crate::camera::note_rtsp_url(&printer, None);
                     log.push("printer_connection", None, format!("{printer}: connection lost ({message}){}", if will_reconnect { ", reconnecting" } else { "" }), json!({"connected": false}));
                 }
                 only3d_bambu::Event::Connected if prev.is_some() => {
@@ -166,6 +169,7 @@ pub fn watch_printer(log: Arc<EventLog>, printer: String, rx: std::sync::mpsc::R
                 _ => {}
             }
         }
+        crate::camera::note_rtsp_url(&printer, None);
     });
 }
 
