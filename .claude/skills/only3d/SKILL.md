@@ -261,6 +261,9 @@ approves it.
   `printer_files {"timelapses": 3}` lists the videos with the newest 3 thumbnails, and `printer_file`
   downloads one to `save_to`.
 - The camera serves one viewer at a time, and a snapshot takes about 2–3 s. Don't hammer it.
+  While a window shows the live view, take pictures through that window's session: they come
+  from its open connection. `camera_off` means the printer says it isn't serving the live view
+  (LAN Only Liveview is off, or the service is down until the printer restarts).
 - After a job the printer can spend a few minutes purifying the chamber air while still
   RUNNING at 100%. The `printer_stage` event says so.
 

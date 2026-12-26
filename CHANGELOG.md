@@ -23,6 +23,16 @@
   doesn't have still stops a print, and `printer_alert` now offers `ignore_for_print` for it
   (a button on the alert in the Printer panel). An agent needs your approval; it holds for one
   print, started within an hour. Alerts with a description are still cleared on the printer.
+- **The live view stays on one camera connection (F-57):** the Printer panel's camera used to
+  open a new connection to the printer's RTSPS stream for every picture, about one every three
+  seconds, and that is suspected (not proven) of taking the H2D's live-view service down until
+  the printer is power-cycled. It now opens one connection, reads a picture a second from it,
+  and closes it properly (an RTSP teardown) when the Camera section is hidden and when only3d
+  quits. `printer_camera` and the print preflight's plate photo take their picture from that
+  connection while it is open instead of opening a second one. A connection is only cut
+  without a teardown when it hasn't closed four seconds after being asked. While the printer's
+  status says it isn't serving the live view (`ipcam.rtsp_url` is `disable`), only3d doesn't
+  connect to the camera and returns `camera_off`; `printer_status` data now has `rtsp_url`.
 
 ## 0.3.0 (2026-12-03)
 

@@ -9,6 +9,7 @@ pub mod agents;
 pub mod assembly;
 pub mod bambu;
 pub mod bambu_export;
+pub mod camera;
 pub mod combine;
 pub mod crash;
 pub mod hostprint;

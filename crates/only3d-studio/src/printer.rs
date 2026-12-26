@@ -1647,42 +1647,45 @@ fn camera_error(e: ToolError, hms: &[only3d_bambu::HmsError]) -> ToolError {
     }
 }
 
+/// The named (or default) Bambu printer's saved settings.
+pub(crate) fn pick_printer(name: Option<&str>) -> Result<PrinterConfig, ToolError> {
+    pick(&load_book(), name)
+}
+
 /// One JPEG frame from a printer's chamber camera: `(printer name, jpeg bytes)`. `width`
-/// scales the frame down (RTSPS cameras only), e.g. for a live preview. Needs no session, so
-/// a GUI can poll it from its own thread.
+/// scales the frame down (RTSPS cameras only), e.g. for a preview. Needs no session, so a GUI
+/// can call it from its own thread. While this process has a live view of the printer open
+/// ([`crate::camera::LiveView`]), the frame comes from that session (at its full size) and no
+/// second one is opened; otherwise one RTSPS session is opened for the frame and closed again.
 pub fn camera_jpeg(name: Option<&str>, width: Option<u32>) -> Result<(String, Vec<u8>), ToolError> {
     let cfg = pick(&load_book(), name)?;
     use only3d_bambu::camera::RTSPS_PORT;
+    // the printer says it isn't serving its live view: nothing to connect to (F-57)
+    if let Some(e) = crate::camera::refused_by_printer(&cfg.name) {
+        return Err(e);
+    }
+    if let Some(r) = crate::camera::live_snapshot(&cfg.name) {
+        return r.map(|jpg| (cfg.name.clone(), jpg));
+    }
     // 1) X1/H2D: RTSPS on 322 (needs "LAN Only Liveview" on the printer), one frame via ffmpeg
     let rtsp = only3d_bambu::route::dial(&cfg, RTSPS_PORT, Duration::from_secs(2)).ok().map(|(_, route)| route);
     let jpg = if let Some(route) = rtsp {
-        let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-        let on_path = || std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(exe)).find(|f| f.is_file()));
-        let ffmpeg = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"].into_iter().map(PathBuf::from).find(|p| p.exists()).or_else(on_path).ok_or_else(|| ToolError::new("ffmpeg_missing", "the H2D camera is an RTSPS H.264 stream and decoding it needs ffmpeg", "brew install ffmpeg"))?;
-        // The printer serves one RTSPS viewer at a time: grabs from every only3d process
-        // (GUI live view, CLI, MCP) take turns through a lock file.
-        let lock_path = crate::config_dir().join("camera.lock");
-        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path).map_err(|e| ToolError::new("camera_failed", format!("camera lock {}: {e}", lock_path.display()), ""))?;
-        let waited = std::time::Instant::now();
-        loop {
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) if waited.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(100)),
-                Err(_) => return Err(ToolError::new("camera_busy", "another only3d process has been using the printer camera for 20 s", "try again in a moment")),
-            }
-        }
+        let ffmpeg = crate::camera::ffmpeg()?;
+        // The printer serves one RTSPS viewer at a time: every only3d process (GUI live view,
+        // CLI, MCP) takes turns through a lock file.
+        let lock = crate::camera::lock(&cfg)?;
         // ffmpeg can't use the remote route's proxy: it gets a port on this computer that does
         let forward = match route {
             only3d_bambu::Route::Proxy => Some(only3d_bambu::route::forward_local(&cfg, RTSPS_PORT, Duration::from_secs(10)).map_err(bambu_err)?),
             only3d_bambu::Route::Direct => None,
         };
         let stream = forward.as_ref().map(|f| f.addr.to_string()).unwrap_or_else(|| only3d_bambu::route::host_port(&cfg.host, RTSPS_PORT));
+        // after its one frame ffmpeg closes the session itself, with a teardown
         let mut child = only3d_model::proc::command(ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp", "-tls_verify", "0", "-timeout", "8000000", "-i"])
-            .arg(format!("rtsps://bblp:{}@{stream}/streaming/live/1", cfg.access_code))
+            .args(crate::camera::input_args(&format!("rtsps://bblp:{}@{stream}/streaming/live/1", cfg.access_code)))
             .args(width.map(|w| vec!["-vf".to_string(), format!("scale={w}:-2")]).unwrap_or_default())
             .args(["-frames:v", "1", "-f", "image2", "-c:v", "mjpeg", "-q:v", "3", "pipe:1"])
-            .stdin(std::process::Stdio::null())
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -1701,8 +1704,8 @@ pub fn camera_jpeg(name: Option<&str>, width: Option<u32>) -> Result<(String, Ve
                 Ok(Some(st)) => break Some(st),
                 Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
                 _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    // ask it to close its session (a teardown); it is killed only if it doesn't
+                    crate::camera::stop(&mut child);
                     break None;
                 }
             }

@@ -4587,6 +4587,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        // close the printer's live view with a teardown before the process goes
+        only3d_studio::camera::close_live_view();
         if self.persist && self.cfg != self.cfg_saved {
             let _ = self.cfg.save();
         }
