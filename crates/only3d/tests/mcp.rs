@@ -95,6 +95,8 @@ fn an_agent_can_model_check_slice_and_look() {
     // let a Bambu printer take only3d's prints, per model), kept to ~1k between them. 62k: a
     // printer's remote route, as fields of `printer_add` (`via`) and `printer_status` (`reach`)
     // rather than tools of their own (~270 chars).
+    // 62.2k: `approvals` (see and withdraw a request that waits for the user), ~700 chars. It
+    // is a tool of its own because it must be callable while the gated call still waits.
     assert!(size < 99_999, "tools/list grew to {size} chars (~{} tokens)", size / 4);
     let find = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap_or_else(|| panic!("tool {n}"));
     assert_eq!(find("describe")["annotations"]["readOnlyHint"], true);

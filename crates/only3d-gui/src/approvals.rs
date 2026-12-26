@@ -4,6 +4,9 @@
 //! until the user answers the dialog drawn by [`ApprovalQueue::ui`], or [`WAIT`] passes. It holds
 //! no session lock meanwhile, so the window keeps working. A desktop notification announces each
 //! request, and one that lapses, for a user who isn't looking at the window (F-29).
+//!
+//! A request can be withdrawn before it is answered (the agent cancelled its call, went away,
+//! or called `approvals`): its dialog closes within a moment and a notification says so.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{sync_channel, SyncSender};
@@ -19,6 +22,9 @@ use crate::theme::{self, pal};
 /// How long a request is on screen before its buttons work: when one request lapses and the next
 /// takes its place, a click or Esc meant for the old one doesn't answer the new one.
 const SETTLE: Duration = Duration::from_millis(800);
+
+/// How often a waiting request looks whether it was withdrawn.
+const WITHDRAWN_EVERY: Duration = Duration::from_millis(100);
 
 /// Whether a request shown since `shown_at` can be answered at `now`.
 fn settled(shown_at: Instant, now: Instant) -> bool {
@@ -53,13 +59,28 @@ impl ApprovalQueue {
                 *n += 1;
                 *n
             };
-            pending.lock().unwrap().push_back(Pending { id, req, reply: tx, deadline: Instant::now() + WAIT });
+            let (withdrawal, deadline) = (req.withdrawal.clone(), Instant::now() + WAIT);
+            pending.lock().unwrap().push_back(Pending { id, req, reply: tx, deadline });
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
             crate::os::notify("Approval needed", &format!("{requester} asks: {title}"));
             ctx.request_repaint();
-            let d = rx.recv_timeout(WAIT).unwrap_or(Decision::TimedOut);
-            if d == Decision::TimedOut {
-                crate::os::notify("Approval request lapsed", &format!("{title}: not done, nobody answered in {}", only3d_studio::approval::wait_text()));
+            let d = loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(left.min(WITHDRAWN_EVERY)) {
+                    Ok(d) => break d,
+                    Err(_) if withdrawal.is_set() => break Decision::Withdrawn,
+                    Err(_) if left.is_zero() => break Decision::TimedOut,
+                    Err(_) => {}
+                }
+            };
+            match d {
+                Decision::TimedOut => crate::os::notify("Approval request lapsed", &format!("{title}: not done, nobody answered in {}", only3d_studio::approval::wait_text())),
+                Decision::Withdrawn => {
+                    // off the screen now, not at the next repaint that happens to come
+                    pending.lock().unwrap().retain(|r| r.id != id);
+                    crate::os::notify("Approval request withdrawn", &format!("{title}: not done, {requester} no longer asks"));
+                }
+                _ => {}
             }
             ctx.request_repaint();
             d
@@ -77,7 +98,8 @@ impl ApprovalQueue {
         let p = pal();
         let mut q = self.pending.lock().unwrap();
         let now = Instant::now();
-        q.retain(|r| r.deadline > now);
+        // a withdrawn request can't be answered, even in the moment before its thread notices
+        q.retain(|r| r.deadline > now && !r.req.withdrawal.is_set());
         let Some(front) = q.front() else {
             self.shown = None;
             return false;

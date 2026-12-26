@@ -1006,6 +1006,8 @@ impl App {
                             title: name.map(|n| format!("Print '{n}' on h2d")).unwrap_or_else(|| "Start a print".into()),
                             details: format!("{what}Ready to print on 'h2d' (15 layers, ~6 min, 3.6 g):\n[x] G-code uses Bambu's own H2D start/end sequence\n[x] G-code check: 8651 extrusions inside the nozzle's reach\n[x] printability checks pass\n[x] printer state IDLE\n[x] nozzle: prints with the right nozzle, which tray 2 feeds\n[x] spool petg-7f7e83-1: 375 g left, job needs 3.6 g\n[x] tray 2: PETG 7F7E83FF (project expects PETG)"),
                             images: all,
+                            id: 0,
+                            withdrawal: Default::default(),
                         });
                     }
                     // the run form of ONLY3D_GUI_TOOL, filled with ONLY3D_GUI_TOOL_ARGS (JSON)

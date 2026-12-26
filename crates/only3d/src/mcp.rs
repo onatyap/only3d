@@ -22,7 +22,7 @@ pub const INSTRUCTIONS: &str = "only3d: parametric 3D modelling, slicing and pri
 Start with `describe`. Model with `add_object` (its description has the shape grammar) and put sizes the user may change in `set_params`. \
 Before saying a part is done, `check` it and `render` it and look at the picture. Errors carry a code and a hint: follow the hint. \
 Your calls go to the only3d window the user has open (its id, like k7m2, is on its agent link chip); with none open, the first call opens one; on `session_choice_needed`, ask the user which and call `session`. \
-Printer actions that start, stop or destroy something wait for the user's approval; on `denied_by_user`, don't retry: ask what they want. \
+Printer actions that start, stop or destroy something wait for the user's approval; on `denied_by_user`, don't retry: ask what they want. If you no longer want a request that is still waiting, take it back (`approvals` withdraw, or cancel the call) so the user isn't left with its dialog. \
 A Bambu printer that refuses only3d's commands (`printer_auth_required`) is in cloud mode or has Developer Mode off: `printer_lan_mode` has the steps for its model; `export` with `open: true` hands the plate to Bambu Studio instead.";
 
 /// Live state an agent (or its user, e.g. via @-mentions in Claude Code) can attach as context:
@@ -118,6 +118,65 @@ pub struct Server {
     rx: Option<std::sync::mpsc::Receiver<String>>,
     backlog: std::collections::VecDeque<String>,
     next_out_id: u64,
+    /// The id of the `tools/call` being answered.
+    current: Option<Value>,
+    /// Requests the client cancelled while they were still queued: they aren't run.
+    cancelled: Vec<Value>,
+}
+
+/// What the client says while one of its calls waits for the user's approval.
+enum Meanwhile {
+    /// It cancelled that call (`notifications/cancelled`) or went away: the reason.
+    Abandoned(String),
+    /// An `approvals` call (list or withdraw), answered now: once the waiting call returned
+    /// there would be nothing left to list or withdraw.
+    Approvals(Value),
+    /// Anything else waits its turn.
+    Later,
+}
+
+/// Sort a line from the client that arrived while call `current` waits for approval. A cancelled
+/// request that is still queued is remembered in `cancelled`.
+fn meanwhile(line: &str, current: Option<&Value>, client: &str, cancelled: &mut Vec<Value>) -> Meanwhile {
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return Meanwhile::Later };
+    match v.get("method").and_then(Value::as_str) {
+        Some("notifications/cancelled") => {
+            let Some(id) = v.pointer("/params/requestId") else { return Meanwhile::Later };
+            if Some(id) == current {
+                let why = v.pointer("/params/reason").and_then(Value::as_str).map(str::trim).filter(|r| !r.is_empty());
+                return Meanwhile::Abandoned(match why {
+                    Some(r) => format!("{client} cancelled the call ({r})"),
+                    None => format!("{client} cancelled the call"),
+                });
+            }
+            cancelled.push(id.clone());
+            Meanwhile::Later
+        }
+        Some("tools/call") if v.pointer("/params/name").and_then(Value::as_str) == Some("approvals") && v.get("id").is_some() => Meanwhile::Approvals(v),
+        _ => Meanwhile::Later,
+    }
+}
+
+fn send(msg: &Value) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{msg}")?;
+    out.flush()
+}
+
+/// The JSON-RPC answer to a `tools/call`.
+fn call_reply(id: &Value, name: &str, r: Result<ToolOutput, ToolError>) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": call_result(name, r)})
+}
+
+fn call_result(name: &str, r: Result<ToolOutput, ToolError>) -> Value {
+    match r {
+        Ok(o) => tool_result(name, o),
+        Err(e) => json!({
+            "content": [{"type": "text", "text": format!("Error {}: {}\nHint: {}", e.code, e.message, e.hint)}],
+            "structuredContent": {"error": e},
+            "isError": true
+        }),
+    }
 }
 
 const HEADLESS_NOTE: &str = "This is a headless session: no only3d window shows it, so the user sees only what you render, export or save. Save the project (`save_project`) or `export` before you finish.";
@@ -125,7 +184,7 @@ const HEADLESS_NOTE: &str = "This is a headless session: no only3d window shows 
 impl Server {
     pub fn new(project: Option<PathBuf>, autosave: bool, allow_live: bool) -> Self {
         let headless = !allow_live || project.is_some();
-        Server { backend: None, project, autosave, headless, lost_window: false, announce: None, client: "an agent".into(), can_elicit: false, rx: None, backlog: Default::default(), next_out_id: 1 }
+        Server { backend: None, project, autosave, headless, lost_window: false, announce: None, client: "an agent".into(), can_elicit: false, rx: None, backlog: Default::default(), next_out_id: 1, current: None, cancelled: Vec::new() }
     }
 
     fn local_studio(&self) -> Studio {
@@ -219,30 +278,7 @@ impl Server {
         let autosave = self.autosave;
         match self.backend.as_mut() {
             None => Err(ToolError::new("no_session", "not attached to an only3d session", "call `session`")),
-            Some(Backend::Live { client, info }) => {
-                let r = client.call(name, args.clone(), Actor::Agent);
-                if matches!(&r, Err(e) if e.code == "live_disconnected") {
-                    let id = info.id.clone();
-                    // never carry on somewhere else unasked: the next call finds what is open
-                    self.backend = None;
-                    self.lost_window = true;
-                    if only3d_studio::approval::gate(name, &args).is_some() {
-                        // the window may have shown the request, the user approved it and it ran:
-                        // only the answer was lost, so the agent mustn't think nothing happened (F-32)
-                        return Err(ToolError::new(
-                            "approval_interrupted",
-                            format!("The connection to the only3d window (session {id}) was lost during `{name}` before its answer came back. The user may have approved it, so it may have been done."),
-                            "don't repeat it: once a window is open (ask the user to reopen only3d if it closed), check printer_status, and print_history after a print, to see whether it ran",
-                        ));
-                    }
-                    return Err(ToolError::new(
-                        "window_closed",
-                        format!("The only3d window (session {id}) closed during `{name}`, so it may not have been done."),
-                        "ask the user whether to reopen only3d; once a window is open, call again and you'll be attached to it (`session` lists what is open)",
-                    ));
-                }
-                r
-            }
+            Some(Backend::Live { .. }) => self.dispatch_live(name, args),
             Some(Backend::Local(_)) if only3d_studio::approval::gate(name, &args).is_some() => self.call_gated_local(name, args),
             Some(Backend::Local(s)) => {
                 let r = s.call(name, args, Actor::Agent);
@@ -255,6 +291,67 @@ impl Server {
                 r
             }
         }
+    }
+
+    /// A call into the window. One that waits for the user's approval is watched: when the
+    /// client cancels it or goes away, the request is withdrawn from the window, and an
+    /// `approvals` call is answered meanwhile on a connection of its own.
+    fn dispatch_live(&mut self, name: &str, args: Value) -> Result<ToolOutput, ToolError> {
+        let gated = only3d_studio::approval::gate(name, &args).is_some();
+        let Server { backend, rx, backlog, current, cancelled, client: who, .. } = self;
+        let Some(Backend::Live { client, info }) = backend.as_mut() else { unreachable!("only called for live sessions") };
+        let (socket, id) = (info.socket.clone(), info.id.clone());
+        let mut closed = false;
+        let mut abandoned = || -> Option<String> {
+            let rx = rx.as_ref()?;
+            loop {
+                let line = match rx.try_recv() {
+                    Ok(l) => l,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) if closed => return None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        closed = true;
+                        return Some(format!("{who} closed"));
+                    }
+                };
+                match meanwhile(&line, current.as_ref(), who, cancelled) {
+                    Meanwhile::Abandoned(why) => return Some(why),
+                    Meanwhile::Approvals(msg) => {
+                        let a = msg.pointer("/params/arguments").cloned().unwrap_or(json!({}));
+                        let r = match LiveClient::connect(&socket) {
+                            Some(mut side) => {
+                                side.client = Some(who.clone());
+                                side.call("approvals", a, Actor::Agent)
+                            }
+                            None => Err(ToolError::new("window_closed", "the only3d window closed just now", "`session` lists what is open")),
+                        };
+                        let _ = send(&call_reply(&msg["id"], "approvals", r));
+                    }
+                    Meanwhile::Later => backlog.push_back(line),
+                }
+            }
+        };
+        let r = if gated { client.call_watched(name, args, Actor::Agent, Some(&mut abandoned)) } else { client.call(name, args, Actor::Agent) };
+        if matches!(&r, Err(e) if e.code == "live_disconnected") {
+            // never carry on somewhere else unasked: the next call finds what is open
+            self.backend = None;
+            self.lost_window = true;
+            if gated {
+                // the window may have shown the request, the user approved it and it ran:
+                // only the answer was lost, so the agent mustn't think nothing happened (F-32)
+                return Err(ToolError::new(
+                    "approval_interrupted",
+                    format!("The connection to the only3d window (session {id}) was lost during `{name}` before its answer came back. The user may have approved it, so it may have been done."),
+                    "don't repeat it: once a window is open (ask the user to reopen only3d if it closed), check printer_status, and print_history after a print, to see whether it ran",
+                ));
+            }
+            return Err(ToolError::new(
+                "window_closed",
+                format!("The only3d window (session {id}) closed during `{name}`, so it may not have been done."),
+                "ask the user whether to reopen only3d; once a window is open, call again and you'll be attached to it (`session` lists what is open)",
+            ));
+        }
+        r
     }
 
     /// `session`: list the open sessions, or switch to one (`id`), a new window (`open`), or
@@ -360,16 +457,18 @@ impl Server {
                 Ok(json!({"tools": tools}))
             }
             "tools/call" => {
+                // cancelled while it waited its turn behind another call: not run, and (as MCP
+                // asks for a cancelled request) not answered
+                if let Some(i) = id.as_ref().and_then(|id| self.cancelled.iter().position(|c| c == id)) {
+                    self.cancelled.remove(i);
+                    return None;
+                }
                 let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                Ok(match self.call(&name, args) {
-                    Ok(o) => tool_result(&name, o),
-                    Err(e) => json!({
-                        "content": [{"type": "text", "text": format!("Error {}: {}\nHint: {}", e.code, e.message, e.hint)}],
-                        "structuredContent": {"error": e},
-                        "isError": true
-                    }),
-                })
+                self.current = id.clone();
+                let r = self.call(&name, args);
+                self.current = None;
+                Ok(call_result(&name, r))
             }
             "resources/list" => Ok(json!({"resources": RESOURCES.iter().map(|(uri, name, mime, _, desc)| json!({"uri": uri, "name": name, "mimeType": mime, "description": desc})).collect::<Vec<_>>()})),
             "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
@@ -422,7 +521,16 @@ impl Server {
                     }
                 }
             }
+            // a cancellation that comes after its request was answered has nothing left to stop
+            "notifications/cancelled" => {
+                if let Some(rid) = params.get("requestId") {
+                    self.cancelled.retain(|c| c != rid);
+                }
+                return None;
+            }
             m if m.starts_with("notifications/") => return None,
+            // an answer nobody waits for any more (to an approval question that was withdrawn)
+            "" if msg.get("result").is_some() || msg.get("error").is_some() => return None,
             other => Err((-32601, format!("method not found: {other}"))),
         };
         let id = id?; // notifications get no reply
@@ -488,13 +596,25 @@ impl Server {
                 None => return call(name, args),
             }
         };
-        let decision = if self.can_elicit { self.elicit(&req) } else { Decision::Unavailable };
+        let mut req = req;
+        // on the session's board while the client's user is asked, so `approvals` sees it
+        let board = {
+            let Some(Backend::Local(s)) = self.backend.as_ref() else { unreachable!() };
+            s.approvals.clone()
+        };
+        let ticket = board.open(&mut req, None);
+        let answer = if self.can_elicit { self.elicit(&req) } else { Decision::Unavailable };
+        let why = board.close(ticket);
+        let decision = if why.is_some() { Decision::Withdrawn } else { answer };
         let Some(Backend::Local(s)) = self.backend.as_mut() else { unreachable!() };
         let mut call = |t: &str, a: Value| s.call(t, a, Actor::Agent);
         finish(&req, args, decision, &mut call, &mut |what, ok| eprintln!("only3d: approval {}: {what}", if ok { "granted" } else { "refused" }))
+            .map_err(|e| only3d_studio::approval::with_reason(e, why.as_deref()))
     }
 
-    /// Ask the client's user to approve `req` (MCP `elicitation/create`); waits up to 5 minutes.
+    /// Ask the client's user to approve `req` (MCP `elicitation/create`); waits up to
+    /// [`WAIT`](only3d_studio::approval::WAIT). When the client cancels the call that asked, or
+    /// the request is withdrawn with `approvals`, the client is told to drop its question.
     fn elicit(&mut self, req: &only3d_studio::approval::ApprovalRequest) -> only3d_studio::approval::Decision {
         use only3d_studio::approval::Decision;
         let id = format!("only3d-approval-{}", self.next_out_id);
@@ -503,23 +623,42 @@ impl Server {
             "message": format!("only3d: {} wants to: {}\n\n{}", req.requester, req.title, req.details),
             "requestedSchema": {"type": "object", "properties": {"approve": {"type": "boolean", "title": "Approve", "description": req.title}}, "required": ["approve"]}
         }});
-        {
-            let mut out = std::io::stdout().lock();
-            if writeln!(out, "{msg}").and_then(|_| out.flush()).is_err() {
-                return Decision::Unavailable;
-            }
+        if send(&msg).is_err() {
+            return Decision::Unavailable;
         }
+        // our question is a request of ours: taking it back is a cancellation the other way
+        let take_back = |why: &str| {
+            let _ = send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id, "reason": why}}));
+            Decision::Withdrawn
+        };
         let deadline = std::time::Instant::now() + only3d_studio::approval::WAIT;
-        let Some(rx) = self.rx.as_ref() else { return Decision::Unavailable };
         while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
-            let Ok(line) = rx.recv_timeout(left) else { break };
-            match serde_json::from_str::<Value>(&line) {
-                Ok(v) if v.get("id") == Some(&json!(id)) && v.get("method").is_none() => {
+            let Some(rx) = self.rx.as_ref() else { return Decision::Unavailable };
+            let line = match rx.recv_timeout(left) {
+                Ok(l) => l,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                // the client is gone: nobody is left to answer, or to hear the answer
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Decision::Withdrawn,
+            };
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if v.get("id") == Some(&json!(id)) && v.get("method").is_none() {
                     let accept = v.pointer("/result/action").and_then(Value::as_str) == Some("accept");
                     let yes = v.pointer("/result/content/approve").and_then(Value::as_bool) == Some(true);
                     return if accept && yes { Decision::Approved } else { Decision::Denied };
                 }
-                _ => self.backlog.push_back(line),
+            }
+            match meanwhile(&line, self.current.as_ref(), &self.client, &mut self.cancelled) {
+                Meanwhile::Abandoned(why) => return take_back(&why),
+                Meanwhile::Approvals(msg) => {
+                    let a = msg.pointer("/params/arguments").cloned().unwrap_or(json!({}));
+                    let Some(Backend::Local(s)) = self.backend.as_mut() else { unreachable!("elicitation is for local sessions") };
+                    let r = s.call("approvals", a, Actor::Agent);
+                    let _ = send(&call_reply(&msg["id"], "approvals", r));
+                    if req.withdrawal.is_set() {
+                        return take_back("withdrawn");
+                    }
+                }
+                Meanwhile::Later => self.backlog.push_back(line),
             }
         }
         Decision::TimedOut
