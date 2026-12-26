@@ -1211,7 +1211,7 @@ fn slice_summary(o: &SliceOutput) -> (String, Value) {
     }
     let data = json!({
         "layers": st.layers, "print_time_s": st.print_time_s, "filament_g": st.filament_g, "filament_m": st.filament_mm / 1000.0,
-        "filament_cost": st.filament_cost, "max_z": st.max_z, "warnings": o.result.warnings, "timings_ms": o.result.timings,
+        "filament_cost": st.filament_cost, "max_z": st.max_z, "warnings": o.result.warnings, "travel": o.result.travel, "timings_ms": o.result.timings,
         "engine": o.engine, "settings_source": o.settings_source, "feature_time_s": st.feature_time_s,
         "package_bytes": o.package.len(), "gcode_bytes": o.result.gcode.len(), "lint": o.lint,
         "filaments": st.filaments.iter().map(|(f, mm, g)| json!({"slot": f + 1, "grams": g, "metres": mm / 1000.0})).collect::<Vec<_>>(),
@@ -3944,6 +3944,73 @@ mod tests {
         s.call("update_object", json!({"id": "l", "mirror": "x"}), Actor::User).unwrap();
         let after = s.evaluated().unwrap().iter().find(|o| o.id == "l").unwrap().report.clone();
         assert!((after.size - before).length() < 0.05 && after.watertight && !after.inverted);
+    }
+
+    #[test]
+    fn a_hollow_ring_prints_around_not_across() {
+        // A 76 mm ring, 2.4 mm wall, with 18 pockets that leave 1 mm: the inner wall loops
+        // break into pieces. They used to print in the order the clipper gave them (by X), so
+        // every other travel crossed the hollow: 2,113 crossings in 150 layers, strings in PETG.
+        let mut s = Studio::new();
+        let ring = json!({"type": "difference", "children": [
+            {"type": "cylinder", "d": 76, "h": 6},
+            {"type": "cylinder", "d": 71.2, "h": 8, "at": [0, 0, -1]},
+            {"type": "polar", "count": 18, "child": {"type": "box", "size": [2.4, 6, 4], "at": [37.8, 0, 1]}}]});
+        s.call("add_object", json!({"id": "ring", "shape": ring, "position": [175, 160], "settings": {"wall_loops": 6, "seam": "rear"}}), Actor::User).unwrap();
+        s.call("slice", json!({}), Actor::Agent).unwrap();
+        let plain = s.last_slice.clone().unwrap();
+        // travels whose straight line passes more than 3 mm inside the ring's inner face
+        let crossings = |r: &only3d_slice::SliceResult| -> usize {
+            let near = |a: [f64; 2], b: [f64; 2]| {
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let t = (((175.0 - a[0]) * dx + (160.0 - a[1]) * dy) / (dx * dx + dy * dy).max(1e-12)).clamp(0.0, 1.0);
+                ((a[0] + t * dx - 175.0).powi(2) + (a[1] + t * dy - 160.0).powi(2)).sqrt() < 35.6 - 3.0
+            };
+            let mut n = 0;
+            for l in &r.layers {
+                let mut cur: Option<[f64; 2]> = None;
+                for (i, p) in l.paths.iter().enumerate() {
+                    if let Some(mut a) = cur {
+                        for &b in l.travels.get(i).into_iter().flatten().chain([&p.start()]) {
+                            n += near(a, b) as usize;
+                            a = b;
+                        }
+                    }
+                    cur = Some(p.end());
+                }
+            }
+            n
+        };
+        // (the order the clipper gave made about 420 here; what is left are moves to a seam or to the
+        // start of the infill)
+        assert!(crossings(&plain.result) < 10, "{}", crossings(&plain.result));
+        assert!(plain.result.warnings.iter().all(|w| !w.contains("open air")), "{:?}", plain.result.warnings);
+        // the outer wall's seam is still at the rear
+        let mid = &plain.result.layers[15];
+        let outer = mid.paths.iter().filter(|p| p.feature == only3d_slice::Feature::OuterWall).max_by(|a, b| a.length().total_cmp(&b.length())).unwrap();
+        assert!(outer.start()[1] > 160.0 + 37.0, "{:?}", outer.start());
+        // inner walls still print before the outer wall
+        let first_outer = mid.paths.iter().position(|p| p.feature == only3d_slice::Feature::OuterWall).unwrap();
+        assert!(mid.paths[..first_outer].iter().all(|p| p.feature == only3d_slice::Feature::InnerWall) && first_outer > 0);
+        assert!(mid.paths[first_outer..].iter().all(|p| p.feature != only3d_slice::Feature::InnerWall));
+
+        // with avoid_crossing_walls the hops over the pockets follow the wall too: the same
+        // paths and filament, less travel over open air, and the config says so
+        s.call("set_process", json!({"overrides": {"avoid_crossing_walls": true}}), Actor::User).unwrap();
+        s.call("slice", json!({}), Actor::Agent).unwrap();
+        let routed = s.last_slice.clone().unwrap();
+        assert!(routed.lint.ok, "{:?}", routed.lint.problems);
+        assert!(routed.result.gcode.contains("; reduce_crossing_wall = 1"));
+        assert_eq!(crossings(&routed.result), 0);
+        assert!((routed.result.stats.filament_mm - plain.result.stats.filament_mm).abs() < 1e-6);
+        assert_eq!(routed.result.layers.iter().map(|l| l.paths.len()).sum::<usize>(), plain.result.layers.iter().map(|l| l.paths.len()).sum::<usize>());
+        let (a, b) = (plain.result.travel, routed.result.travel);
+        assert!(b.detours > 100 && a.detours == 0, "{a:?} {b:?}");
+        assert!(b.air_mm < 0.2 * a.air_mm, "{a:?} {b:?}");
+        // a detour limit sends the long ones straight again
+        s.call("set_process", json!({"overrides": {"avoid_crossing_walls": true, "max_travel_detour": 0.01}}), Actor::User).unwrap();
+        s.call("slice", json!({}), Actor::Agent).unwrap();
+        assert!(s.last_slice.as_ref().unwrap().result.travel.detours < b.detours / 2);
     }
 
     #[test]

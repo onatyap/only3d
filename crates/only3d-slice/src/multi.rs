@@ -308,7 +308,7 @@ mod tests {
     }
 
     fn layer(i: usize, paths: Vec<Path>) -> LayerPlan {
-        LayerPlan { index: i, z: 0.2 * (i + 1) as f64, height: 0.2, paths, objects: vec![] }
+        LayerPlan { index: i, z: 0.2 * (i + 1) as f64, height: 0.2, paths, travels: vec![], objects: vec![] }
     }
 
     #[test]

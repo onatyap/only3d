@@ -122,6 +122,10 @@ pub struct LayerPlan {
     pub z: f64,
     pub height: f64,
     pub paths: Vec<Path>,
+    /// With `avoid_crossing_walls`: for path `i`, the points the nozzle passes on its way to the
+    /// path's start (a detour along a wall). Empty when every travel of the layer is straight.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub travels: Vec<Vec<P>>,
     /// Objects that have material on this layer.
     pub objects: Vec<usize>,
 }
@@ -147,7 +151,9 @@ pub(crate) fn top_gap(s: &SliceSettings) -> usize {
 
 struct Island {
     object: usize,
-    walls: Vec<Path>,
+    /// Wall levels in print order (with inner walls first: the innermost level, …, the outer
+    /// wall). The pieces of a level are visited nearest-first when the layer is ordered.
+    walls: Vec<Vec<Path>>,
     infill_area: Region,
 }
 
@@ -256,7 +262,6 @@ fn walls_for_shape(shape: &Shape, layer: usize, h: f64, s: &SliceSettings, objec
     let v_o = cap_speed(s, if first { s.first_layer_speed } else { s.outer_wall_speed }, w_o, h);
     let v_i = cap_speed(s, if first { s.first_layer_speed } else { s.inner_wall_speed }, w_i, h);
 
-    let mut walls: Vec<Path> = Vec::new();
     let mut last_inset = 0.0;
     let mut last_width = w_o;
     let mut outer_seam: Option<P> = None;
@@ -272,19 +277,12 @@ fn walls_for_shape(shape: &Shape, layer: usize, h: f64, s: &SliceSettings, objec
         let loops = ring_paths(&ring, k, layer, s, object, last_width, if k == 0 { v_o } else { v_i }, &mut outer_seam);
         inner_loops.push(loops);
     }
-    match s.wall_order {
-        WallOrder::InnerOuter => {
-            for l in inner_loops.iter().rev() {
-                walls.extend(l.iter().cloned());
-            }
-        }
-        WallOrder::OuterInner => {
-            for l in &inner_loops {
-                walls.extend(l.iter().cloned());
-            }
-        }
+    inner_loops.retain(|l| !l.is_empty());
+    if s.wall_order == WallOrder::InnerOuter {
+        inner_loops.reverse();
     }
-    let infill_area = if inner_loops.is_empty() {
+    let walls = inner_loops;
+    let infill_area = if walls.is_empty() {
         Vec::new()
     } else {
         // The infill area reaches `infill_wall_overlap` into the last wall. Open it (shrink, then
@@ -383,7 +381,6 @@ fn arachne_walls(shape: &Shape, layer: usize, h: f64, s: &SliceSettings, object:
             break;
         }
     }
-    let mut walls: Vec<Path> = Vec::new();
     let infill_area = match last_ring {
         None => Vec::new(),
         Some((ring, sp)) => {
@@ -400,11 +397,10 @@ fn arachne_walls(shape: &Shape, layer: usize, h: f64, s: &SliceSettings, object:
             poly::drop_small(poly::offset(&core, open), 0.05)
         }
     };
-    match s.wall_order {
-        WallOrder::InnerOuter => levels.iter().rev().for_each(|l| walls.extend(l.iter().cloned())),
-        WallOrder::OuterInner => levels.iter().for_each(|l| walls.extend(l.iter().cloned())),
+    if s.wall_order == WallOrder::InnerOuter {
+        levels.reverse();
     }
-    Island { object, walls, infill_area }
+    Island { object, walls: levels, infill_area }
 }
 
 fn point_in_region(r: &Region, p: P) -> bool {
@@ -423,6 +419,40 @@ fn point_in_region(r: &Region, p: P) -> bool {
         }
     }
     inside
+}
+
+/// How far `cur` is from the nearest place a path of `group` can start (either end of an open
+/// path).
+fn entry_dist(group: &[Path], cur: P) -> f64 {
+    group.iter().map(|p| if p.closed { dist(p.start(), cur) } else { dist(p.start(), cur).min(dist(p.end(), cur)) }).fold(f64::INFINITY, f64::min)
+}
+
+/// Move `group` to `out` nearest-first from `cur`, which follows the nozzle. Open paths print
+/// from whichever end is nearer; closed ones keep their start (the seam).
+fn nearest_first(mut group: Vec<Path>, cur: &mut P, out: &mut Vec<Path>) {
+    out.reserve(group.len());
+    while !group.is_empty() {
+        let (mut best, mut best_d, mut rev) = (0, f64::INFINITY, false);
+        for (i, p) in group.iter().enumerate() {
+            let d = dist(p.start(), *cur);
+            if d < best_d {
+                (best, best_d, rev) = (i, d, false);
+            }
+            if !p.closed {
+                let d = dist(p.end(), *cur);
+                if d < best_d {
+                    (best, best_d, rev) = (i, d, true);
+                }
+            }
+        }
+        let mut p = group.swap_remove(best);
+        if rev {
+            p.pts.reverse();
+            p.widths.reverse();
+        }
+        *cur = p.end();
+        out.push(p);
+    }
 }
 
 /// Distance from `p` to the nearest edge of `r`.
@@ -678,7 +708,8 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
         .map(|l| {
             let h = stack.heights[l];
             let first = l == 0;
-            let mut by_island: Vec<(P, Vec<Path>)> = Vec::new();
+            // per island: its wall levels, then everything else it prints
+            let mut by_island: Vec<(Vec<Vec<Path>>, Vec<Path>)> = Vec::new();
             let mut present = Vec::new();
             for isl in &islands[l] {
                 let o = &objects[isl.object];
@@ -686,7 +717,7 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                 if !present.contains(&isl.object) {
                     present.push(isl.object);
                 }
-                let mut paths = isl.walls.clone();
+                let mut paths: Vec<Path> = Vec::new();
                 let infill = &isl.infill_area;
                 // what covers this body above and below: the whole object, all its bodies
                 let cov = o.cover.unwrap_or(o.regions);
@@ -782,8 +813,8 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                         }
                     }
                 }
-                if let Some(p) = paths.first() {
-                    by_island.push((p.start(), paths));
+                if !isl.walls.is_empty() || !paths.is_empty() {
+                    by_island.push((isl.walls.clone(), paths));
                 }
             }
             // supports are islands of their own
@@ -814,60 +845,37 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                 if !sup[l].floor.is_empty() {
                     paths.extend(fill_paths(&sup[l].floor, Feature::SupportInterface, a, s.support_interface_spacing, w, v, 1.0, oi, 0.0));
                 }
-                if let Some(p) = paths.first() {
-                    by_island.push((p.start(), paths));
+                if !paths.is_empty() {
+                    by_island.push((Vec::new(), paths));
                 }
             }
-            // order paths inside each island (islands themselves are ordered sequentially below,
-            // continuing from where the previous layer ended)
-            let mut islands_out: Vec<Vec<Path>> = Vec::new();
-            for (_, mut paths) in by_island.drain(..) {
-                let mut ordered: Vec<Path> = Vec::new();
-                let mut cur = paths[0].start();
-                // inside an island: walls in planned order, infill groups by feature, each
-                // group nearest-neighbour ordered (open paths may be reversed)
-                let walls: Vec<Path> = paths.iter().filter(|p| matches!(p.feature, Feature::InnerWall | Feature::OuterWall)).cloned().collect();
-                paths.retain(|p| !matches!(p.feature, Feature::InnerWall | Feature::OuterWall));
-                for w in walls {
-                    cur = w.end();
-                    ordered.push(w);
-                }
-                for f in [Feature::Support, Feature::SupportInterface, Feature::SparseInfill, Feature::SolidInfill, Feature::Bridge, Feature::BottomSurface, Feature::TopSurface, Feature::Ironing] {
-                    let mut group: Vec<Path> = paths.iter().filter(|p| p.feature == f).cloned().collect();
-                    while !group.is_empty() {
-                        let (gi, rev) = (0..group.len())
-                            .flat_map(|g| [(g, false), (g, true)])
-                            .filter(|(g, r)| !*r || !group[*g].closed)
-                            .min_by(|a, b| {
-                                let pa = if a.1 { group[a.0].end() } else { group[a.0].start() };
-                                let pb = if b.1 { group[b.0].end() } else { group[b.0].start() };
-                                dist(pa, cur).total_cmp(&dist(pb, cur))
-                            })
-                            .unwrap();
-                        let mut p = group.swap_remove(gi);
-                        if rev {
-                            p.pts.reverse();
-                            p.widths.reverse();
+            // Group what each island prints: its wall levels in planned order, then the rest by
+            // feature. The pieces of a group are ordered below, where the nozzle position is known.
+            let islands_out: Vec<Vec<Vec<Path>>> = by_island
+                .into_iter()
+                .map(|(mut groups, paths)| {
+                    for f in [Feature::Support, Feature::SupportInterface, Feature::SparseInfill, Feature::SolidInfill, Feature::Bridge, Feature::BottomSurface, Feature::TopSurface, Feature::Ironing] {
+                        let group: Vec<Path> = paths.iter().filter(|p| p.feature == f).cloned().collect();
+                        if !group.is_empty() {
+                            groups.push(group);
                         }
-                        cur = p.end();
-                        ordered.push(p);
                     }
-                }
-                islands_out.push(ordered);
-            }
-            (LayerPlan { index: l, z: stack.tops[l], height: h, paths: Vec::new(), objects: present }, islands_out)
+                    groups
+                })
+                .collect();
+            (LayerPlan { index: l, z: stack.tops[l], height: h, paths: Vec::new(), travels: Vec::new(), objects: present }, islands_out)
         })
         .collect::<Vec<_>>()
         .into_iter()
         .scan([0.0f64, 0.0f64], |cur, (mut plan, mut islands)| {
-            // nearest-neighbour island order, carrying the nozzle position across layers
+            // The nearest island first, then inside it the nearest piece of each group, carrying
+            // the nozzle position along and across layers. On a hollow part this walks around the
+            // ring, where an order fixed beforehand jumped from side to side across the hollow.
             while !islands.is_empty() {
-                let i = (0..islands.len()).min_by(|&a, &b| dist(islands[a][0].start(), *cur).total_cmp(&dist(islands[b][0].start(), *cur))).unwrap();
-                let isl = islands.swap_remove(i);
-                if let Some(last) = isl.last() {
-                    *cur = last.end();
+                let i = (0..islands.len()).min_by(|&a, &b| entry_dist(&islands[a][0], *cur).total_cmp(&entry_dist(&islands[b][0], *cur))).unwrap();
+                for group in islands.swap_remove(i) {
+                    nearest_first(group, cur, &mut plan.paths);
                 }
-                plan.paths.extend(isl);
             }
             Some(plan)
         })
@@ -1049,15 +1057,15 @@ mod tests {
                 .sum()
         };
         assert!(walls_for_shape(&fin(0.3), 5, h, &classic, 0).walls.is_empty(), "classic leaves a 0.3 mm fin out");
-        let thin = walls_for_shape(&fin(0.3), 5, h, &arachne, 0).walls;
+        let thin = walls_for_shape(&fin(0.3), 5, h, &arachne, 0).walls.concat();
         assert_eq!(thin.len(), 1, "{thin:?}");
         assert!(!thin[0].closed && thin[0].widths.iter().all(|w| (*w - arachne.min_bead_width).abs() < 1e-9));
 
-        let mid = walls_for_shape(&fin(0.6), 5, h, &arachne, 0).walls;
+        let mid = walls_for_shape(&fin(0.6), 5, h, &arachne, 0).walls.concat();
         assert_eq!(mid.len(), 1, "one line, not a loop");
         let laid = area_laid(&mid);
         assert!(laid > 0.6 * 10.0 * 0.85 && laid < 0.6 * 10.0 * 1.1, "{laid:.2} mm² for 6 mm²");
-        let overfilled = area_laid(&walls_for_shape(&fin(0.6), 5, h, &classic, 0).walls);
+        let overfilled = area_laid(&walls_for_shape(&fin(0.6), 5, h, &classic, 0).walls.concat());
         assert!(overfilled > laid * 1.3, "classic's loop overlaps itself: {overfilled:.2} vs {laid:.2}");
     }
 
@@ -1067,8 +1075,9 @@ mod tests {
         let sq: Shape = vec![vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]];
         let classic = walls_for_shape(&sq, 5, 0.2, &SliceSettings::default(), 0);
         let arachne = walls_for_shape(&sq, 5, 0.2, &SliceSettings { wall_generator: WallGenerator::Arachne, ..Default::default() }, 0);
-        assert_eq!(classic.walls.len(), arachne.walls.len());
-        for (a, b) in classic.walls.iter().zip(&arachne.walls) {
+        let (cw, aw) = (classic.walls.concat(), arachne.walls.concat());
+        assert_eq!(cw.len(), aw.len());
+        for (a, b) in cw.iter().zip(&aw) {
             assert!((a.length() - b.length()).abs() < 0.05, "{} vs {}", a.length(), b.length());
             assert_eq!(a.feature, b.feature);
         }

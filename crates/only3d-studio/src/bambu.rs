@@ -675,6 +675,9 @@ fn base_settings(machine: &Config, process: &Config, fil: &Config, extruder: usi
         retract_min_travel: fs.retraction.minimum_travel.unwrap_or_else(|| m("retraction_minimum_travel", 1.0)),
         z_hop: fs.retraction.z_hop.unwrap_or_else(|| m("z_hop", 0.4)),
         wipe_distance: fs.retraction.wipe_distance.unwrap_or_else(|| m("wipe_distance", 1.0)),
+        avoid_crossing_walls: process.get_bool("reduce_crossing_wall").unwrap_or(false),
+        // mm; Bambu Studio also takes a percentage of the direct travel, read here as no limit
+        max_travel_detour: process.get_str("max_travel_detour_distance").filter(|v| !v.contains('%')).and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0).max(0.0),
         extruder: extruder as u32,
         dialect: dialect(machine, process),
         support_area: None,
