@@ -183,6 +183,59 @@ pub struct ThreeMfMeta {
     pub painted: bool,
     /// The whole `Metadata/project_settings.config` (printer, process and filament settings).
     pub settings: Option<serde_json::Value>,
+    /// Each object's own settings, as Bambu config keys and values (`top_shell_layers` = `0`).
+    pub object_settings: Vec<Vec<(String, String)>>,
+    /// Each object's height ranges (Bambu Studio's height range modifier): from z, to z (mm
+    /// above the object's base) and the range's settings as Bambu config keys and values.
+    pub object_ranges: Vec<Vec<HeightRange>>,
+}
+
+/// (from z, to z, settings) of a height range.
+pub type HeightRange = (f64, f64, Vec<(String, String)>);
+
+/// `Metadata/layer_config_ranges.xml`: height ranges by 1-based object number.
+fn read_layer_ranges(xml: &str) -> HashMap<usize, Vec<HeightRange>> {
+    let mut out: HashMap<usize, Vec<HeightRange>> = HashMap::new();
+    let mut r = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let (mut obj, mut key): (Option<usize>, Option<String>) = (None, None);
+    let mut range: Option<HeightRange> = None;
+    loop {
+        match r.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                let attrs: HashMap<String, String> = e.attributes().flatten().map(|a| (String::from_utf8_lossy(a.key.as_ref()).to_string(), a.unescape_value().map(|c| c.into_owned()).unwrap_or_default())).collect();
+                let num = |k: &str| attrs.get(k).and_then(|x| x.trim().parse::<f64>().ok());
+                match e.local_name().as_ref() {
+                    b"object" => obj = attrs.get("id").and_then(|x| x.trim().parse().ok()),
+                    b"range" => range = num("min_z").zip(num("max_z")).map(|(a, b)| (a, b, Vec::new())),
+                    b"option" => key = attrs.get("opt_key").cloned(),
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if let (Some(k), Some(rg)) = (key.as_ref(), range.as_mut()) {
+                    let v = t.unescape().map(|c| c.trim().to_string()).unwrap_or_default();
+                    if !v.is_empty() {
+                        rg.2.push((k.clone(), v));
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => match e.local_name().as_ref() {
+                b"option" => key = None,
+                b"range" => {
+                    if let (Some(o), Some(rg)) = (obj, range.take()) {
+                        out.entry(o).or_default().push(rg);
+                    }
+                }
+                b"object" => obj = None,
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
 }
 
 fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
@@ -219,6 +272,7 @@ pub fn read_with_meta(bytes: &[u8]) -> Result<(Vec<ImportedObject>, ThreeMfMeta)
     // every part by object: (part id, extruder, subtype, name)
     let mut part_info: HashMap<u32, Vec<(u32, Option<u32>, String, String)>> = HashMap::new();
     let mut plate_of: HashMap<u32, u32> = HashMap::new();
+    let mut own: HashMap<u32, Vec<(String, String)>> = HashMap::new();
     if let Some(ms) = text("Metadata/model_settings.config") {
         let mut r = Reader::from_str(&ms);
         r.config_mut().trim_text(true);
@@ -269,6 +323,12 @@ pub fn read_with_meta(bytes: &[u8]) -> Result<(Vec<ImportedObject>, ThreeMfMeta)
                             }
                             _ => {}
                         },
+                        // the object's own settings
+                        b"metadata" if !in_plate && part_meta.is_none() && !matches!(key, Some("name") | None) => {
+                            if let (Some(id), Some(k), Some(v)) = (obj, key, attrs.get("value")) {
+                                own.entry(id).or_default().push((k.to_string(), v.clone()));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -306,7 +366,11 @@ pub fn read_with_meta(bytes: &[u8]) -> Result<(Vec<ImportedObject>, ThreeMfMeta)
         meta.object_filaments.push(main);
         meta.object_extra_filaments.push(extra);
         meta.object_plates.push(plate_of.get(id).copied());
+        meta.object_settings.push(own.remove(id).unwrap_or_default());
     }
+    // height ranges are numbered by object, from 1, in build order
+    let mut ranges = text("Metadata/layer_config_ranges.xml").map(|x| read_layer_ranges(&x)).unwrap_or_default();
+    meta.object_ranges = (0..ids.len()).map(|k| ranges.remove(&(k + 1)).unwrap_or_default()).collect();
     // label each part with its filament; modifiers and negative volumes are not solid parts
     for (k, o) in objects.iter_mut().enumerate() {
         let Some(info) = ids.get(k).and_then(|id| part_info.get(id)) else { continue };
@@ -337,6 +401,8 @@ pub fn read_with_meta(bytes: &[u8]) -> Result<(Vec<ImportedObject>, ThreeMfMeta)
     meta.object_filaments.resize(objects.len(), None);
     meta.object_extra_filaments.resize(objects.len(), Vec::new());
     meta.object_plates.resize(objects.len(), None);
+    meta.object_settings.resize(objects.len(), Vec::new());
+    meta.object_ranges.resize(objects.len(), Vec::new());
     meta.plates = meta.object_plates.iter().flatten().copied().max().unwrap_or(1);
     meta.painted = bytes_contain_paint(bytes);
     for (o, f) in objects.iter_mut().zip(&meta.object_filaments) {
@@ -487,6 +553,8 @@ pub struct ObjectData {
     pub plate: u32,
     /// Per-object overrides as Bambu config keys and values (`wall_loops` = `4`).
     pub settings: Vec<(String, String)>,
+    /// Height ranges with settings of their own, as Bambu config keys and values.
+    pub ranges: Vec<HeightRange>,
 }
 
 /// Bambu Studio loads a 3MF's settings only when the file says it was written by
@@ -616,10 +684,35 @@ pub fn write_project(objects: &[ImportedObject], project: Option<&ProjectData>) 
         if let Some(pd) = project {
             w(&mut z, "Metadata/project_settings.config", pd.settings.as_bytes())?;
             w(&mut z, "Metadata/model_settings.config", model_settings(objects, &written, pd).as_bytes())?;
+            if let Some(lr) = layer_ranges(pd) {
+                w(&mut z, "Metadata/layer_config_ranges.xml", lr.as_bytes())?;
+            }
         }
         z.finish().map_err(|e| perr(e.to_string()))?;
     }
     Ok(buf.into_inner())
+}
+
+/// `Metadata/layer_config_ranges.xml`, as Bambu Studio writes it: each object's height ranges
+/// under its 1-based number. None when no object has any.
+fn layer_ranges(pd: &ProjectData) -> Option<String> {
+    if pd.objects.iter().all(|o| o.ranges.is_empty()) {
+        return None;
+    }
+    let mut x = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<objects>\n");
+    for (k, o) in pd.objects.iter().enumerate().filter(|(_, o)| !o.ranges.is_empty()) {
+        x.push_str(&format!(" <object id=\"{}\">\n", k + 1));
+        for (a, b, opts) in &o.ranges {
+            x.push_str(&format!("  <range min_z=\"{a}\" max_z=\"{b}\">\n"));
+            for (key, v) in opts {
+                x.push_str(&format!("   <option opt_key=\"{}\">{}</option>\n", xml_esc(key), xml_esc(v)));
+            }
+            x.push_str("  </range>\n");
+        }
+        x.push_str(" </object>\n");
+    }
+    x.push_str("</objects>\n");
+    Some(x)
 }
 
 /// `Metadata/model_settings.config`: each object's name, filament and own settings, its parts'
@@ -765,8 +858,8 @@ mod tests {
         let pd = ProjectData {
             settings: settings.to_string(),
             objects: vec![
-                ObjectData { filament: 1, plate: 1, settings: vec![("wall_loops".into(), "5".into())] },
-                ObjectData { filament: 1, plate: 2, settings: Vec::new() },
+                ObjectData { filament: 1, plate: 1, settings: vec![("wall_loops".into(), "5".into())], ranges: Vec::new() },
+                ObjectData { filament: 1, plate: 2, settings: Vec::new(), ranges: vec![(1.0, 1.2, vec![("sparse_infill_pattern".into(), "lightning".into()), ("sparse_infill_density".into(), "50%".into())])] },
             ],
             plate_names: vec!["Shade".into(), "Flower".into()],
         };
@@ -777,6 +870,9 @@ mod tests {
         assert_eq!(meta.object_filaments, vec![Some(1), Some(1)]);
         assert_eq!(meta.object_extra_filaments, vec![vec![], vec![2]]);
         assert_eq!(meta.object_plates, vec![Some(1), Some(2)]);
+        // each object's own settings and height ranges come back as written
+        assert_eq!(meta.object_settings, vec![vec![("wall_loops".to_string(), "5".to_string())], vec![]]);
+        assert_eq!(meta.object_ranges, vec![vec![], pd.objects[1].ranges.clone()]);
         assert_eq!(back.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), vec!["diffuser", "orchid"]);
         assert_eq!(back[1].parts.iter().map(|p| (p.name.as_str(), p.filament)).collect::<Vec<_>>(), vec![("petals", Some(1)), ("lip", Some(2))]);
         // placed where they were (the item transform puts the centred mesh back)

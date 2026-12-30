@@ -738,19 +738,47 @@ fn infill_of(name: &str) -> InfillPattern {
     match name {
         "concentric" => InfillPattern::Concentric,
         "gyroid" => InfillPattern::Gyroid,
+        "hilbertcurve" => InfillPattern::HilbertCurve,
+        "lightning" => InfillPattern::Lightning,
         "line" | "zig-zag" | "rectilinear" | "monotonic" | "monotonicline" | "alignedrectilinear" => InfillPattern::Rectilinear,
         _ => InfillPattern::Grid,
     }
 }
 
-/// Whether only3d's slicer prints `sparse_infill_pattern` as asked (gyroid, cubic, lightning…
-/// it doesn't).
+/// An object's or height range's setting from a Bambu Studio project, as only3d's key and
+/// value. None for what only3d doesn't keep per object (or a pattern it doesn't print).
+pub(crate) fn object_setting_from_bambu(key: &str, value: &str) -> Option<(&'static str, serde_json::Value)> {
+    use serde_json::json;
+    let num = || value.trim().trim_end_matches('%').parse::<f64>().ok();
+    let int = || num().map(|x| json!(x.round().max(0.0) as u64));
+    let flag = || json!(matches!(value.trim(), "1" | "true"));
+    Some(match key {
+        "sparse_infill_density" => ("infill_density", json!((num()? / 100.0).clamp(0.0, 1.0))),
+        "sparse_infill_pattern" if native_infill(value) && !value.is_empty() => ("infill_pattern", serde_json::to_value(infill_of(value)).ok()?),
+        "infill_direction" => ("infill_angle", json!(num()?.rem_euclid(180.0))),
+        "top_shell_layers" => ("top_layers", int()?),
+        "bottom_shell_layers" => ("bottom_layers", int()?),
+        "wall_loops" => ("wall_loops", int()?),
+        "wall_generator" => ("wall_generator", json!(if value == "arachne" { "arachne" } else { "classic" })),
+        "outer_wall_speed" => ("outer_wall_speed", json!(num()?)),
+        "inner_wall_speed" => ("inner_wall_speed", json!(num()?)),
+        "sparse_infill_speed" => ("sparse_infill_speed", json!(num()?)),
+        "internal_solid_infill_speed" => ("solid_infill_speed", json!(num()?)),
+        "top_surface_speed" => ("top_surface_speed", json!(num()?)),
+        "enable_support" => ("support", flag()),
+        "brim_width" => ("brim_width", json!(num()?)),
+        _ => return None,
+    })
+}
+
+/// Whether only3d's slicer prints `sparse_infill_pattern` as asked (cubic, honeycomb… it
+/// doesn't).
 fn native_infill(name: &str) -> bool {
-    matches!(name, "" | "grid" | "concentric" | "gyroid" | "line" | "zig-zag" | "rectilinear" | "monotonic" | "monotonicline" | "alignedrectilinear")
+    matches!(name, "" | "grid" | "concentric" | "gyroid" | "hilbertcurve" | "lightning" | "line" | "zig-zag" | "rectilinear" | "monotonic" | "monotonicline" | "alignedrectilinear")
 }
 
 /// F-54: the job's config says what this slice prints. A process asking for an infill only3d's
-/// slicer doesn't have (cubic, lightning…) gets a warning naming what it prints instead, and the
+/// slicer doesn't have (cubic, honeycomb…) gets a warning naming what it prints instead, and the
 /// config (the G-code's CONFIG block and project_settings.config) names that, so the file never
 /// claims a pattern the G-code doesn't have. An infill or wall generator set with set_process is
 /// written there too.
@@ -762,10 +790,12 @@ fn settings_as_printed(cfg: &mut Config, infill: InfillPattern, walls: WallGener
         InfillPattern::Rectilinear => "rectilinear",
         InfillPattern::Concentric => "concentric",
         InfillPattern::Gyroid => "gyroid",
+        InfillPattern::HilbertCurve => "hilbertcurve",
+        InfillPattern::Lightning => "lightning",
     };
     if !native_infill(&asked) && infill_of(&asked) == infill {
         notes.push(format!(
-            "the process asks for {asked} infill, which only3d's slicer doesn't have: this slice prints {ours} infill. For {asked}, slice the plate in Bambu Studio (export_bambu_project); or choose grid, rectilinear, concentric or gyroid (set_process infill_pattern) to make this a choice"
+            "the process asks for {asked} infill, which only3d's slicer doesn't have: this slice prints {ours} infill. For {asked}, slice the plate in Bambu Studio (export_bambu_project); or choose grid, rectilinear, concentric, gyroid, hilbert_curve or lightning (set_process infill_pattern) to make this a choice"
         ));
     }
     if !native_infill(&asked) || infill_of(&asked) != infill {
@@ -1209,15 +1239,15 @@ mod tests {
     #[test]
     fn unsupported_settings_are_said_and_not_claimed() {
         let mut cfg = Config::new();
-        cfg.insert("sparse_infill_pattern", "lightning".to_string());
+        cfg.insert("sparse_infill_pattern", "cubic".to_string());
         let mut notes = Vec::new();
-        settings_as_printed(&mut cfg, infill_of("lightning"), WallGenerator::Classic, true, &mut notes);
+        settings_as_printed(&mut cfg, infill_of("cubic"), WallGenerator::Classic, true, &mut notes);
         assert_eq!(cfg.get_str("sparse_infill_pattern"), Some("grid"));
         assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].contains("lightning infill") && notes[0].contains("prints grid infill"), "{}", notes[0]);
+        assert!(notes[0].contains("cubic infill") && notes[0].contains("prints grid infill"), "{}", notes[0]);
 
         // what only3d prints as asked: nothing to say, nothing rewritten
-        for (name, bambu) in [("zig-zag", true), ("rectilinear", false), ("grid", true), ("concentric", true), ("gyroid", true)] {
+        for (name, bambu) in [("zig-zag", true), ("rectilinear", false), ("grid", true), ("concentric", true), ("gyroid", true), ("hilbertcurve", true), ("lightning", true)] {
             for walls in ["classic", "arachne"] {
                 let mut cfg = Config::new();
                 cfg.insert("sparse_infill_pattern", name.to_string());

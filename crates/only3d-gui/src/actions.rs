@@ -182,13 +182,16 @@ impl Ctx<'_> {
                 add["position"] = json!([jf(p[0] + 10.0, 2), jf(p[1] + 10.0, 2)]);
             }
             out.push(("add_object".to_string(), add));
-            if o.scale != [1.0; 3] || !o.settings.is_empty() || o.hidden {
+            if o.scale != [1.0; 3] || !o.settings.is_empty() || !o.height_ranges.is_empty() || o.hidden {
                 let mut up = json!({ "id": id });
                 if o.scale != [1.0; 3] {
                     up["scale"] = json!(o.scale);
                 }
                 if !o.settings.is_empty() {
                     up["settings"] = json!(o.settings);
+                }
+                if !o.height_ranges.is_empty() {
+                    up["height_ranges"] = json!(o.height_ranges);
                 }
                 if o.hidden {
                     up["hidden"] = json!(true);

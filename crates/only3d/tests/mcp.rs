@@ -97,8 +97,10 @@ fn an_agent_can_model_check_slice_and_look() {
     // waits for the user), ~700 chars. It is a tool of its own because it must be callable
     // while the gated call still waits. 65k: generators, as two tools (`generators` to list,
     // add, remove, and take a GitHub link with `repo` and `guide`; `generate` to run) plus
-    // `vars` on import_file, ~2.4k.
-    assert!(size < 65_000, "tools/list grew to {size} chars (~{} tokens)", size / 4);
+    // `vars` on import_file, ~2.4k. 65.4k: `height_ranges` on update_object (heights of an
+    // object with their own settings) and `settings` on add_object, ~400 chars; their fields
+    // carry no descriptions of their own.
+    assert!(size < 65_400, "tools/list grew to {size} chars (~{} tokens)", size / 4);
     let find = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap_or_else(|| panic!("tool {n}"));
     assert_eq!(find("describe")["annotations"]["readOnlyHint"], true);
     assert!(find("add_object")["inputSchema"]["$defs"].get("Node").is_some());

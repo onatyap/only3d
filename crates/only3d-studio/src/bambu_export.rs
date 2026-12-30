@@ -69,6 +69,8 @@ pub(crate) fn map_overrides(ov: &std::collections::BTreeMap<String, Value>, proc
                     Some("rectilinear") => "zig-zag",
                     Some("concentric") => "concentric",
                     Some("gyroid") => "gyroid",
+                    Some("hilbert_curve") => "hilbertcurve",
+                    Some("lightning") => "lightning",
                     _ => "grid",
                 },
             ),
