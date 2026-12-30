@@ -371,7 +371,7 @@ mod tests {
         let lens: Vec<f64> = [1.8, 0.9]
             .iter()
             .map(|&r| {
-                let out = generate(&[area.clone()], &[area.clone()], &[r], &[0.2]);
+                let out = generate(std::slice::from_ref(&area), std::slice::from_ref(&area), &[r], &[0.2]);
                 for p in out[0].iter().flatten() {
                     assert!(p[0] > -1e-6 && p[0] < 20.0 + 1e-6 && p[1] > -1e-6 && p[1] < 20.0 + 1e-6, "{p:?}");
                 }

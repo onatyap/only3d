@@ -4208,7 +4208,7 @@ mod tests {
         s.call("slice", json!({}), Actor::Agent).unwrap();
         // (the ring's own settings apply since add_object takes `settings`: with its six walls
         // the short detours inside the wall stay, and the hops over the pockets go straight)
-        let limited = s.last_slice.as_ref().unwrap().result.travel.clone();
+        let limited = s.last_slice.as_ref().unwrap().result.travel;
         assert!(limited.detours < b.detours * 4 / 5 && limited.air_mm > 0.5 * a.air_mm, "{limited:?} vs {b:?}");
     }
 
