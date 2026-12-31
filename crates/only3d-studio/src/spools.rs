@@ -1097,7 +1097,8 @@ pub fn sync_now(s: &mut Studio, name: Option<&str>) -> Result<(String, Vec<Strin
                     .query_row("SELECT id FROM prints WHERE state='EXPORTED' AND ?1 LIKE job_name || '%' ORDER BY started_at DESC LIMIT 1", [&name], |r| r.get(0))
                     .ok();
                 let pid = match exported {
-                    Some(pid) => {
+                    Some(export) => {
+                        let pid = db.export_to_print(&export)?;
                         db.conn.execute("UPDATE prints SET state=?2, printer=?3, printer_task_id=?4, started_at=?5 WHERE id=?1", params![pid, state, printer, task_id, now_iso()]).map_err(dbe)?;
                         changes.push(format!("{pid}: only3d export '{name}' is now printing on {printer}"));
                         changes.extend(charge_estimate(&db, &pid)?);
@@ -1197,16 +1198,17 @@ pub fn forget_exports(job_name: &str) -> Result<usize, ToolError> {
 }
 
 #[allow(clippy::too_many_arguments)]
-/// Record a print (or an export that may be printed elsewhere) with full traceability:
-/// project version, per-object grams, slot → spool, and ledger entries charging the spools.
-/// Record a print (or an export) of the last slice: its project version, objects and, per
-/// filament it uses, the spool and tray (`trays`: 1-based slot → tray) with the grams expected.
+/// Record a print of the last slice: its project version, objects and, per filament it uses,
+/// the spool and tray (`trays`: 1-based slot → tray) with the grams expected. With state
+/// `EXPORTED` it records an exported file instead, under an export id (`E-0001`) that takes no
+/// print number: the file becomes a print when a printer is seen running it.
 pub fn record_print(s: &Studio, state: &str, job_name: &str, remote_file: Option<&str>, printer: Option<&str>, task_id: Option<&str>, trays: &[(u32, i32)], charge: bool) -> Result<String, ToolError> {
     let sl = s.last_slice.clone().ok_or_else(|| ToolError::new("not_sliced", "nothing sliced", "call slice first"))?;
     let db = Db::open()?;
     let path = s.project_path.as_deref().map(|p| dunce::canonicalize(p).unwrap_or(p.to_path_buf()));
     let version = db.project_version(&s.project, path.as_deref(), if state == "EXPORTED" { "export" } else { "print" })?;
-    let pid = db.new_print_id()?;
+    // an export gets an export id: it becomes a print, with a print number, when a printer runs it
+    let pid = if state == "EXPORTED" { db.new_export_id()? } else { db.new_print_id()? };
     let st = &sl.result.stats;
     let md5 = gcode_id(&sl.result.gcode);
     let settings = serde_json::to_string(&json!({"process": s.project.process, "printer": s.project.printer, "layer_height": sl.result.job.settings.layer_height, "infill": sl.result.job.settings.infill_density, "walls": sl.result.job.settings.wall_loops})).unwrap_or_default();
@@ -1283,7 +1285,8 @@ fn t_history(_s: &mut Studio, i: HistoryIn) -> Result<ToolOutput, ToolError> {
          ORDER BY p.started_at DESC LIMIT ?3",
         &[&i.spool, &i.project, &(i.limit.unwrap_or(30) as i64)],
     )?;
-    // exported files waiting to be printed elsewhere aren't prints yet (F-33): count them only
+    // exported files waiting to be printed elsewhere aren't prints (F-33): they have export ids
+    // (E-0001) and are only counted here
     let exports: i64 = db.conn.query_row("SELECT COUNT(*) FROM prints WHERE state='EXPORTED'", [], |r| r.get(0)).unwrap_or(0);
     let waiting = if exports > 0 { format!("\n({exports} exported file(s) not printed yet are left out; print_detail shows one by id.)") } else { String::new() };
     if rows.is_empty() {
@@ -1369,7 +1372,7 @@ fn t_print_update(_s: &mut Studio, i: PrintUpdateIn) -> Result<ToolOutput, ToolE
 
 fn t_print_delete(_s: &mut Studio, i: IdIn) -> Result<ToolOutput, ToolError> {
     let state = Db::open()?.delete_print(&i.id)?;
-    Ok(ToolOutput::text(format!("Deleted print record {} ({state}). Its number is not reused.", i.id)))
+    Ok(ToolOutput::text(if state == "EXPORTED" { format!("Deleted the record of export {}.", i.id) } else { format!("Deleted print record {} ({state}). Its number is not reused.", i.id) }))
 }
 
 #[derive(Deserialize, JsonSchema)]
