@@ -578,7 +578,12 @@ fn slope_loops(area: &Region, w: f64, h: f64, speed: f64, s: &SliceSettings, obj
             break;
         }
         for c in ring.iter().flatten().filter(|c| c.len() >= 3) {
-            out.push(Path { feature: Feature::SolidInfill, pts: c.clone(), closed: true, width: w, flow: 1.0, speed: v, object, widths: Vec::new(), limits: Vec::new() });
+            let p = Path { feature: Feature::SolidInfill, pts: c.clone(), closed: true, width: w, flow: 1.0, speed: v, object, widths: Vec::new(), limits: Vec::new() };
+            // a speck of a loop, where the band is just wide enough for two lines: not worth a
+            // travel (the centre lines leave out the same)
+            if p.length() >= 3.0 * w {
+                out.push(p);
+            }
         }
         area = poly::offset(&ring, w / 2.0 - sp);
         if area.is_empty() {
