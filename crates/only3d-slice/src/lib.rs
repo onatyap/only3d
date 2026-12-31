@@ -139,9 +139,16 @@ pub fn slice(job: &SliceJob, hooks: &dyn MachineHooks) -> Result<SliceResult, Sl
             reused += 1;
             continue;
         }
-        let (r, open) = slicer::slice_mesh(&o.mesh, &planes);
+        let (r, issues) = slicer::slice_mesh_checked(&o.mesh, &planes);
+        let open = issues.open;
         if open > 0 {
             warnings.push(format!("'{}': {open} open contour(s) while slicing — the mesh is not watertight; walls may be missing", o.id));
+        }
+        if issues.distorted > 0 {
+            warnings.push(format!(
+                "'{}': {} contour(s) changed area when simplified and were kept as meshed — check holes and thin features in the preview (section at a few heights)",
+                o.id, issues.distorted
+            ));
         }
         first_of.insert(keys[i], i);
         regions.push(r);
