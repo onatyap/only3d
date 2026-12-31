@@ -4,7 +4,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::poly::{self, dist, Contour, Region, Shape, P};
-use crate::{arachne, gyroid, hilbert, lightning};
+use crate::{arachne, connect, gyroid, hilbert, lightning};
 use crate::settings::{FuzzySkin, InfillPattern, SeamPosition, SliceSettings, SupportType, WallGenerator, WallOrder};
 use crate::slicer::LayerStack;
 
@@ -194,6 +194,13 @@ struct Island {
     walls: Vec<Vec<Path>>,
     infill_area: Region,
 }
+
+/// A sparse infill line end that has no neighbour to join gets a hook this many line widths long
+/// along the wall (Bambu Studio's `sparse_infill_anchor`, 400%).
+const SPARSE_ANCHOR: f64 = 4.0;
+/// Sparse infill line ends are joined along the wall when the way between them is shorter than
+/// this (Bambu Studio's `sparse_infill_anchor_max`, 20 mm).
+const SPARSE_ANCHOR_MAX: f64 = 20.0;
 
 /// Infill areas narrower than (1 - this) solid-line spacings are dropped (PrusaSlicer's value).
 const INSET_OVERLAP_TOLERANCE: f64 = 0.4;
@@ -1017,7 +1024,7 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                     let shell_top = cover_above.map(|c| poly::difference(infill, &c)).unwrap_or_default();
                     let shell_bot = cover_below.map(|c| poly::difference(infill, &c)).unwrap_or_default();
                     let shell = poly::union(&shell_top, &shell_bot);
-                    let mut slope: Region = Vec::new();
+                    let surfaces = poly::union(&top, &bottom);
                     if s.ensure_vertical_shell_thickness && !inside.is_empty() {
                         // Solid too where one of those layers has only a wall over (under) this
                         // spot: on a slope the walls step sideways and would leave the shell one
@@ -1030,17 +1037,44 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                             open = poly::intersection(&open, &inside[j]);
                         }
                         let band = poly::difference(infill, &open);
-                        // without slivers thinner than two thirds of a line, and with gaps too
-                        // narrow for sparse infill closed
+                        // What is inside this layer (not its own top or bottom surface) and
+                        // solid, the shells and the band together, tidied as Bambu Studio does
+                        // (`discover_vertical_shells`): without slivers thinner than two thirds
+                        // of a line, and with gaps too narrow for sparse infill closed.
+                        let internal = poly::difference(infill, &surfaces);
+                        let raw = poly::intersection(&poly::union(&shell, &band), &internal);
                         let sp = SliceSettings::spacing(s.solid_infill_width, stack.heights[l]) * 1.05;
                         let (thin, gap) = (0.325 * sp, 0.6 * sp);
-                        let band = poly::offset(&poly::offset(&poly::offset(&band, -thin), thin + gap), -gap);
-                        // what the ordinary shells and surfaces leave of it gets loops of its own
-                        let rest = poly::difference(&poly::intersection(&band, infill), &poly::union(&shell, &poly::union(&top, &bottom)));
-                        slope = poly::drop_small(rest, s.solid_infill_width * s.solid_infill_width);
+                        let tidy = poly::offset(&poly::offset(&poly::offset(&raw, -thin), thin + gap), -gap);
+                        // Then without the small patches: any under 1.5 mm of line, and those
+                        // under 8 mm that lie wholly inside the object (under the layer above and
+                        // over the layer below). Such a patch is the far end of a shell that the
+                        // walls already close; solid there only adds starts and stops. A patch
+                        // that is all there is of an island's inside stays.
+                        let volume = poly::intersection(above, below);
+                        let islands = internal.iter().flatten().count();
+                        let kept: Region = tidy
+                            .into_iter()
+                            .filter(|piece| {
+                                let piece = std::slice::from_ref(piece);
+                                let area = poly::region_area(&piece.to_vec());
+                                let small = area < 1.5 * sp || (area < 8.0 * sp && poly::region_area(&poly::difference(&piece.to_vec(), &volume)) < 1e-6);
+                                !small || poly::difference(&internal, &poly::offset(&piece.to_vec(), sp)).iter().flatten().count() < islands
+                            })
+                            .collect();
+                        let solid = poly::intersection(&kept, &internal);
+                        // The ordinary shells get a zig-zag where at least two lines fit side by
+                        // side; the rest of it (the band, and shells as narrow as a band) gets
+                        // loops of its own.
+                        let shells = poly::intersection(&solid, &shell);
+                        let internal_solid = poly::drop_small(poly::intersection(&poly::offset(&poly::offset(&shells, -sp), sp), &shells), min_area);
+                        let slope = poly::drop_small(poly::difference(&solid, &internal_solid), s.solid_infill_width * s.solid_infill_width);
+                        let sparse = poly::drop_small(poly::difference(&internal, &poly::union(&internal_solid, &slope)), min_area);
+                        return Fill { top, bottom, internal_solid, slope, sparse };
                     }
-                    let internal_solid = poly::drop_small(poly::difference(&poly::difference(&shell, &top), &bottom), min_area);
-                    let sparse = poly::drop_small(poly::difference(infill, &poly::union(&poly::union(&shell, &slope), &poly::union(&top, &bottom))), min_area);
+                    let internal_solid = poly::drop_small(poly::difference(&shell, &surfaces), min_area);
+                    let sparse = poly::drop_small(poly::difference(infill, &poly::union(&shell, &surfaces)), min_area);
+                    let slope = Vec::new();
                     Fill { top, bottom, internal_solid, slope, sparse }
                 })
                 .collect()
@@ -1101,21 +1135,30 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                     if s.infill_density > 0.0 && !sparse.is_empty() {
                         let sp = SliceSettings::spacing(w_sp, h);
                         let v = cap_speed(s, if first { v_first } else { s.sparse_infill_speed }, w_sp, h);
+                        // Lines stop half a line short of the area's edge and are joined along
+                        // that inner edge, as in Bambu Studio.
+                        let inner = poly::offset(sparse, -sp / 2.0);
+                        let (anchor, anchor_max) = (SPARSE_ANCHOR * w_sp, SPARSE_ANCHOR_MAX);
+                        let joined = |lines: Vec<Vec<P>>| -> Vec<Path> {
+                            connect::connect(lines, &inner, anchor, anchor_max, w_sp)
+                                .into_iter()
+                                .map(|pts| Path { feature: Feature::SparseInfill, pts, closed: false, width: w_sp, flow: 1.0, speed: v, object: isl.object, widths: Vec::new(), limits: Vec::new() })
+                                .collect()
+                        };
                         match s.infill_pattern {
                             InfillPattern::Grid => {
+                                // both directions are joined together: an end's neighbour on the
+                                // edge is often a line of the other direction
                                 let spacing = 2.0 * sp / s.infill_density;
-                                paths.extend(fill_paths(sparse, Feature::SparseInfill, s.infill_angle, spacing, w_sp, v, 1.0, isl.object, 0.0));
-                                paths.extend(fill_paths(sparse, Feature::SparseInfill, s.infill_angle + 90.0, spacing, w_sp, v, 1.0, isl.object, 0.0));
+                                let mut segs = poly::hatch(&inner, s.infill_angle, spacing, 0.0);
+                                segs.extend(poly::hatch(&inner, s.infill_angle + 90.0, spacing, 0.0));
+                                paths.extend(joined(segs.into_iter().map(|s| s.to_vec()).collect()));
                             }
                             InfillPattern::Rectilinear => {
                                 let spacing = sp / s.infill_density;
-                                paths.extend(fill_paths(sparse, Feature::SparseInfill, solid_angle, spacing, w_sp, v, 1.0, isl.object, 0.0));
+                                paths.extend(joined(poly::hatch(&inner, solid_angle, spacing, 0.0).into_iter().map(|s| s.to_vec()).collect()));
                             }
-                            InfillPattern::Gyroid => {
-                                for pts in gyroid::lines(sparse, stack.tops[l], sp, s.infill_density) {
-                                    paths.push(Path { feature: Feature::SparseInfill, pts, closed: false, width: w_sp, flow: 1.0, speed: v, object: isl.object, widths: Vec::new(), limits: Vec::new() });
-                                }
-                            }
+                            InfillPattern::Gyroid => paths.extend(joined(gyroid::lines(&inner, stack.tops[l], sp, s.infill_density))),
                             InfillPattern::HilbertCurve => {
                                 for pts in hilbert::lines(sparse, sp, s.infill_density) {
                                     paths.push(Path { feature: Feature::SparseInfill, pts, closed: false, width: w_sp, flow: 1.0, speed: v, object: isl.object, widths: Vec::new(), limits: Vec::new() });
@@ -1545,6 +1588,79 @@ mod tests {
             assert_eq!(a.feature, b.feature);
         }
         assert!((poly::region_area(&classic.infill_area) - poly::region_area(&arachne.infill_area)).abs() < 0.5);
+    }
+
+    /// A comb: a 50 x 30 block with a row of 2 mm slots cut 12 mm deep into one side, like the
+    /// teeth of a patterned roller.
+    fn comb() -> Region {
+        let mut c: Contour = vec![[100.0, 100.0], [150.0, 100.0], [150.0, 130.0]];
+        for k in (0..6).rev() {
+            let x = 105.0 + 8.0 * k as f64;
+            c.extend([[x + 2.0, 130.0], [x + 2.0, 118.0], [x, 118.0], [x, 130.0]]);
+        }
+        c.push([100.0, 130.0]);
+        poly::from_loops(&[c])
+    }
+
+    #[test]
+    fn sparse_infill_lines_are_joined_along_the_wall_not_across_the_part() {
+        let stack = LayerStack::new(10.0, 0.2, 0.2);
+        let regions: Vec<Region> = vec![comb(); stack.len()];
+        for pattern in [InfillPattern::Grid, InfillPattern::Rectilinear] {
+            let s = SliceSettings { infill_pattern: pattern, infill_density: 0.1, ..Default::default() };
+            let layers = plan(&[PlannerObject { regions: &regions, settings: &s, cover: None, support: false, interface_object: None, ranges: &[] }], &stack, &s);
+            let l = 25;
+            let isl = walls_for_shape(&regions[l][0], l, 0.2, &s, 0);
+            let sp = SliceSettings::spacing(s.infill_width, 0.2);
+            let sparse: Vec<&Path> = layers[l].paths.iter().filter(|p| p.feature == Feature::SparseInfill).collect();
+            assert!(!sparse.is_empty());
+            let (mut lines, mut joins) = (0.0, 0.0);
+            for p in &sparse {
+                for w in p.pts.windows(2) {
+                    // a stroke is a line of the pattern (at 45° or 135°) or runs along the edge
+                    // of the infill area, half a line inside it (a little more round a corner)
+                    let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
+                    if (dx.abs() - dy.abs()).abs() < 1e-6 * (dx.abs() + dy.abs()) {
+                        lines += dist(w[0], w[1]);
+                        continue;
+                    }
+                    joins += dist(w[0], w[1]);
+                    for q in [w[0], w[1], [(w[0][0] + w[1][0]) / 2.0, (w[0][1] + w[1][1]) / 2.0]] {
+                        let d = dist_to_boundary(&isl.infill_area, q);
+                        assert!(d > sp / 2.0 - 0.02 && d < sp, "{pattern:?}: a join {d} mm from the wall at {q:?}");
+                    }
+                }
+            }
+            // the lines lay the density; the joins add to it, but stay a fraction of it
+            let want = poly::region_area(&isl.infill_area) * s.infill_density / sp;
+            assert!(lines > want * 0.75 && lines < want * 1.25, "{pattern:?}: {lines} mm of lines for {want}");
+            assert!(joins > 0.0 && joins < lines * 0.5, "{pattern:?}: {joins} mm of joins on {lines} mm of lines");
+        }
+    }
+
+    #[test]
+    fn small_solid_patches_inside_the_object_are_left_sparse() {
+        // a 30 mm block with a stud on its side that ends half way up: under the stud's top the
+        // shell reaches a patch of the stud's inside. A small stud's patch is dropped, as in
+        // Bambu Studio; a big one's stays solid.
+        let run = |stud: f64| {
+            let block = |with: bool| -> Region {
+                let mut c: Contour = vec![[100.0, 100.0], [130.0, 100.0]];
+                if with {
+                    c.extend([[130.0, 115.0 - stud / 2.0], [130.0 + stud, 115.0 - stud / 2.0], [130.0 + stud, 115.0 + stud / 2.0], [130.0, 115.0 + stud / 2.0]]);
+                }
+                c.extend([[130.0, 130.0], [100.0, 130.0]]);
+                poly::from_loops(&[c])
+            };
+            let stack = LayerStack::new(10.0, 0.2, 0.2);
+            let regions: Vec<Region> = (0..stack.len()).map(|l| block(l < 25)).collect();
+            let s = SliceSettings::default();
+            let layers = plan(&[PlannerObject { regions: &regions, settings: &s, cover: None, support: false, interface_object: None, ranges: &[] }], &stack, &s);
+            // two layers under the stud's top
+            solid_mm(&layers[22])
+        };
+        assert!(run(2.4) < 1e-9, "{}", run(2.4));
+        assert!(run(8.0) > 30.0, "{}", run(8.0));
     }
 
     #[test]

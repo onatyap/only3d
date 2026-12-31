@@ -8,10 +8,10 @@ use std::f64::consts::{PI, TAU};
 
 use crate::poly::{self, Region, P};
 
-/// Scale between the density and the gyroid's period. OrcaSlicer's `FillGyroid::DensityAdjust`
-/// is 2.44; 2.70 lays the line length Bambu Studio 2.09 lays on the H2D presets (a 30 mm cube at
-/// 15%: the same, 30%: 7% more), where 2.44 came out 10% short.
-const DENSITY_ADJUST: f64 = 2.70;
+/// Scale between the density and the gyroid's period: Bambu Studio's `FillGyroid::DensityAdjust`.
+/// The waves alone come out about a tenth short of the density; the joins along the walls
+/// ([`crate::connect`]) make up the rest, as they do in Bambu Studio.
+const DENSITY_ADJUST: f64 = 2.44;
 
 /// The gyroid's lines at height `z` (mm) inside `area`, for lines `spacing` apart at full
 /// density and a sparse density of `density` (0..1).
