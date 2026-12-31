@@ -301,6 +301,16 @@ pub struct SliceSettings {
     /// walls, so a sloped surface keeps a full shell (Bambu Studio's
     /// `ensure_vertical_shell_thickness`).
     pub ensure_vertical_shell_thickness: bool,
+    /// Speed of the loops that fill behind a slope (mm/s; Bambu Studio's `vertical_shell_speed`,
+    /// 80% of the internal solid infill there).
+    pub vertical_shell_speed: f64,
+    /// Slow walls down where they hang over the layer below (Bambu Studio's
+    /// `enable_overhang_speed`).
+    pub overhang_slowdown: bool,
+    /// Wall speeds (mm/s) by how much of the line's width has nothing under it: 10–25%, 25–50%,
+    /// 50–75%, 75–100%, and all of it. 0 = no slowdown for that band (Bambu Studio's
+    /// `overhang_1_4_speed` … `overhang_4_4_speed`, `overhang_totally_speed`).
+    pub overhang_speeds: [f64; 5],
     /// The most a detour may add to a travel, mm; a longer one goes straight. 0 = no limit
     /// (Bambu Studio's `max_travel_detour_distance`).
     pub max_travel_detour: f64,
@@ -404,6 +414,9 @@ impl Default for SliceSettings {
             wipe_distance: 1.0,
             avoid_crossing_walls: false,
             ensure_vertical_shell_thickness: true,
+            vertical_shell_speed: 200.0,
+            overhang_slowdown: true,
+            overhang_speeds: [0.0, 50.0, 30.0, 10.0, 10.0],
             max_travel_detour: 0.0,
             extruder: 1,
         }
@@ -455,6 +468,7 @@ pub const PER_OBJECT: &[&str] = &[
     "solid_infill_speed",
     "top_surface_speed",
     "bridge_speed",
+    "vertical_shell_speed",
     "first_layer_speed",
     "first_layer_infill_speed",
 ];
@@ -663,6 +677,8 @@ pub fn catalog() -> Vec<SettingInfo> {
         s("solid_infill_speed", "Internal solid infill", "speed", "number", "mm/s", 10.0, 600.0, 5.0, "", true),
         s("top_surface_speed", "Top surface", "speed", "number", "mm/s", 10.0, 600.0, 5.0, "", false),
         s("bridge_speed", "Bridge", "speed", "number", "mm/s", 5.0, 200.0, 5.0, "", true),
+        s("vertical_shell_speed", "Fill behind slopes", "speed", "number", "mm/s", 10.0, 600.0, 5.0, "The loops that fill behind a sloped wall (ensure_vertical_shell_thickness).", true),
+        b("overhang_slowdown", "Slow down for overhangs", "speed", "Walls slow down where they hang over the layer below: the more of the line has nothing under it, the slower (50, 30 and 10 mm/s from a quarter of its width on, as Bambu Studio's presets set it). Off prints every wall at full speed, which is faster and leaves rougher undersides.", false),
         s("first_layer_speed", "First layer", "speed", "number", "mm/s", 5.0, 200.0, 5.0, "", false),
         s("first_layer_infill_speed", "First layer infill", "speed", "number", "mm/s", 5.0, 300.0, 5.0, "", true),
         s("travel_speed", "Travel", "speed", "number", "mm/s", 50.0, 1000.0, 10.0, "", true),

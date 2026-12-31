@@ -94,6 +94,11 @@ pub struct Path {
     /// `width` throughout.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub widths: Vec<f64>,
+    /// A speed limit per point (mm/s), where the line slows down along its way (walls over an
+    /// overhang): a segment runs at the lower of its ends' limits and of `speed`. Empty means
+    /// `speed` throughout.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<f64>,
 }
 
 impl Path {
@@ -103,6 +108,14 @@ impl Path {
             l += dist(*self.pts.last().unwrap(), self.pts[0]);
         }
         l
+    }
+    /// The speed of the segment that ends at point `i` (point `len` is the start of a closed
+    /// path again).
+    pub fn segment_speed(&self, i: usize) -> f64 {
+        if self.limits.len() != self.pts.len() || i == 0 {
+            return self.speed;
+        }
+        self.speed.min(self.limits[i - 1]).min(self.limits[i % self.limits.len()])
     }
     pub fn start(&self) -> P {
         self.pts[0]
@@ -164,6 +177,8 @@ struct Fill {
     top: Region,
     bottom: Region,
     internal_solid: Region,
+    /// The band behind a slope (`ensure_vertical_shell_thickness`), filled with loops along it.
+    slope: Region,
     sparse: Region,
 }
 
@@ -345,7 +360,7 @@ fn ring_paths(ring: &Region, k: u32, layer: usize, s: &SliceSettings, object: us
                 let seed = ((object as u64) << 48) ^ ((layer as u64) << 24) ^ ((k as u64) << 16) ^ ((si as u64) << 8) ^ ci as u64;
                 pts = fuzzy_loop(&pts, s.fuzzy_skin_thickness, s.fuzzy_skin_point_distance, &mut Rng::new(seed));
             }
-            loops.push(Path { feature: if k == 0 { Feature::OuterWall } else { Feature::InnerWall }, pts, closed: true, width, flow: 1.0, speed, object, widths: Vec::new() });
+            loops.push(Path { feature: if k == 0 { Feature::OuterWall } else { Feature::InnerWall }, pts, closed: true, width, flow: 1.0, speed, object, widths: Vec::new(), limits: Vec::new() });
         }
     }
     loops
@@ -359,7 +374,7 @@ fn bead_paths(beads: Vec<arachne::Bead>, feature: Feature, speed: f64, s: &Slice
         .map(|b| {
             let wmax = b.widths.iter().copied().fold(0.0, f64::max);
             let mean = b.widths.iter().sum::<f64>() / b.widths.len().max(1) as f64;
-            Path { feature, pts: b.pts, closed: b.closed, width: mean, flow: 1.0, speed: cap_speed(s, speed, wmax, h), object, widths: b.widths }
+            Path { feature, pts: b.pts, closed: b.closed, width: mean, flow: 1.0, speed: cap_speed(s, speed, wmax, h), object, widths: b.widths, limits: Vec::new() }
         })
         .collect()
 }
@@ -441,7 +456,7 @@ fn boxes_touch(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
 }
 
-fn point_in_region(r: &Region, p: P) -> bool {
+fn point_in_region(r: &[Shape], p: P) -> bool {
     let mut inside = false;
     for s in r {
         for c in s {
@@ -487,6 +502,7 @@ fn nearest_first(mut group: Vec<Path>, cur: &mut P, out: &mut Vec<Path>) {
         if rev {
             p.pts.reverse();
             p.widths.reverse();
+            p.limits.reverse();
         }
         *cur = p.end();
         out.push(p);
@@ -494,7 +510,7 @@ fn nearest_first(mut group: Vec<Path>, cur: &mut P, out: &mut Vec<Path>) {
 }
 
 /// Distance from `p` to the nearest edge of `r`.
-fn dist_to_boundary(r: &Region, p: P) -> f64 {
+fn dist_to_boundary(r: &[Shape], p: P) -> f64 {
     let mut best = f64::INFINITY;
     for c in r.iter().flatten() {
         let n = c.len();
@@ -549,8 +565,221 @@ fn fill_paths(area: &Region, feature: Feature, angle: f64, spacing: f64, width: 
     let segs = poly::hatch(area, angle, spacing, phase);
     link_segments(segs, area, spacing * 2.5, width)
         .into_iter()
-        .map(|pts| Path { feature, pts, closed: false, width, flow, speed, object, widths: Vec::new() })
+        .map(|pts| Path { feature, pts, closed: false, width, flow, speed, object, widths: Vec::new(), limits: Vec::new() })
         .collect()
+}
+
+/// Fill `area`, the band behind a slope, with loops that follow it (Bambu Studio fills its
+/// "floating vertical shell" the same way): a loop along each edge where two lines fit side by
+/// side, and a centre line as wide as the band where they do not. A zig-zag across a band one or
+/// two lines wide is all turns: it prints slowly, shakes the printer and overfills.
+fn slope_loops(area: &Region, w: f64, h: f64, speed: f64, s: &SliceSettings, object: usize) -> Vec<Path> {
+    let sp = SliceSettings::spacing(w, h);
+    let prm = arachne::Params { nominal: w, min_width: s.min_bead_width.max(h), min_feature: s.min_feature_size };
+    let v = cap_speed(s, speed, w, h);
+    let mut out = Vec::new();
+    // where the next loop's lines go, out to their outer edges
+    let mut area = area.clone();
+    for _ in 0..200 {
+        let open = poly::offset(&poly::offset(&area, -sp), sp);
+        let thin = poly::drop_small(poly::difference(&area, &open), w * w * 0.25);
+        // the axis of a band has a point per outline point and wavers with its edges: straighten
+        // it (a quarter of a line at most, inside solid fill) and leave out dabs shorter than
+        // they are wide
+        let lines = arachne::centre_lines(&thin, &prm).into_iter().map(|b| straighten(b, w * 0.25)).filter(|b| b.closed || b.pts.windows(2).map(|p| dist(p[0], p[1])).sum::<f64>() >= 2.0 * w);
+        out.extend(bead_paths(lines.collect(), Feature::SolidInfill, speed, s, h, object));
+        let ring = poly::offset(&poly::difference(&area, &thin), -w / 2.0);
+        if ring.is_empty() {
+            break;
+        }
+        for c in ring.iter().flatten().filter(|c| c.len() >= 3) {
+            let p = Path { feature: Feature::SolidInfill, pts: c.clone(), closed: true, width: w, flow: 1.0, speed: v, object, widths: Vec::new(), limits: Vec::new() };
+            // a speck of a loop, where the band is just wide enough for two lines: not worth a
+            // travel (the centre lines leave out the same)
+            if p.length() >= 3.0 * w {
+                out.push(p);
+            }
+        }
+        area = poly::offset(&ring, w / 2.0 - sp);
+        if area.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+/// A line of varying width without the points that lie within `tol` of the line through their
+/// kept neighbours (Douglas–Peucker); a closed one keeps its first point. The points that stay
+/// take the width of the stretch around them.
+fn straighten(b: arachne::Bead, tol: f64) -> arachne::Bead {
+    let n = b.pts.len();
+    if n < 3 {
+        return b;
+    }
+    let mut pts = b.pts.clone();
+    if b.closed {
+        pts.push(pts[0]);
+    }
+    let m = pts.len();
+    let mut keep = vec![false; m];
+    (keep[0], keep[m - 1]) = (true, true);
+    if b.closed {
+        // a loop needs a third point to stay a loop: the one farthest from the first
+        let far = (1..m - 1).max_by(|&i, &j| dist(pts[i], pts[0]).total_cmp(&dist(pts[j], pts[0]))).unwrap();
+        keep[far] = true;
+    }
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut prev = 0;
+    for i in 1..m {
+        if keep[i] {
+            stack.push((prev, i));
+            prev = i;
+        }
+    }
+    while let Some((i, j)) = stack.pop() {
+        let (a, c) = (pts[i], pts[j]);
+        let (dx, dy) = (c[0] - a[0], c[1] - a[1]);
+        let l2 = dx * dx + dy * dy;
+        let (mut worst, mut at) = (tol, None);
+        for (k, q) in pts.iter().enumerate().take(j).skip(i + 1) {
+            let t = if l2 > 0.0 { (((q[0] - a[0]) * dx + (q[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+            let d = dist(*q, [a[0] + t * dx, a[1] + t * dy]);
+            if d > worst {
+                (worst, at) = (d, Some(k));
+            }
+        }
+        if let Some(k) = at {
+            keep[k] = true;
+            stack.push((i, k));
+            stack.push((k, j));
+        }
+    }
+    let idx: Vec<usize> = (0..n).filter(|&i| keep[i]).collect();
+    // each kept point speaks for the stretch around it: the median width from the kept point
+    // before it to the one after (a single point's width may be a pinch at a corner)
+    let widths = (0..idx.len())
+        .map(|j| {
+            let (lo, hi) = (idx[j.saturating_sub(1)], idx[(j + 1).min(idx.len() - 1)]);
+            let mut ws = b.widths[lo..=hi].to_vec();
+            ws.sort_by(f64::total_cmp);
+            ws[ws.len() / 2]
+        })
+        .collect();
+    arachne::Bead { pts: idx.iter().map(|&i| b.pts[i]).collect(), widths, closed: b.closed }
+}
+
+/// The layer below, for measuring how far a wall hangs over it: its shapes with their bounding
+/// boxes, so a point is only measured against the shapes near it.
+struct Below<'a> {
+    shapes: Vec<([f64; 4], &'a Shape)>,
+}
+
+impl<'a> Below<'a> {
+    fn new(r: &'a Region) -> Self {
+        let shapes = r
+            .iter()
+            .filter(|s| !s.is_empty() && s[0].len() >= 3)
+            .map(|s| {
+                let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+                for p in &s[0] {
+                    b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])];
+                }
+                (b, s)
+            })
+            .collect();
+        Below { shapes }
+    }
+
+    /// How far `p` is outside the layer below (negative: that far inside), looking no further
+    /// than `reach`; `reach` itself when nothing is that near.
+    fn outside(&self, p: P, reach: f64) -> f64 {
+        let (mut d, mut inside) = (reach, false);
+        for (b, shape) in &self.shapes {
+            if p[0] < b[0] - reach || p[1] < b[1] - reach || p[0] > b[2] + reach || p[1] > b[3] + reach {
+                continue;
+            }
+            let one = std::slice::from_ref(*shape);
+            d = d.min(dist_to_boundary(one, p));
+            inside ^= point_in_region(one, p);
+        }
+        if inside { -d } else { d }
+    }
+}
+
+/// Slow the walls of a layer down where they hang over the layer `below` (Bambu Studio's
+/// overhang speeds): each point gets the speed for the share of the line's width that has
+/// nothing under it there. Long segments are measured every millimetre, and get a point where
+/// the speed changes.
+fn slow_overhangs(walls: &mut [Vec<Path>], below: &Below, s: &SliceSettings) {
+    for p in walls.iter_mut().flatten() {
+        let w = p.width;
+        let limit = |q: P| {
+            // the line reaches w/2 past its centre: hanging share of its width
+            let share = (below.outside(q, w) + w / 2.0) / w;
+            let band = if share >= 1.0 - 1e-6 {
+                4
+            } else if share >= 0.75 {
+                3
+            } else if share >= 0.5 {
+                2
+            } else if share >= 0.25 {
+                1
+            } else if share >= 0.1 {
+                0
+            } else {
+                return p.speed;
+            };
+            let v = s.overhang_speeds[band];
+            if v > 0.0 { v.min(p.speed) } else { p.speed }
+        };
+        let n = p.pts.len();
+        if n < 2 {
+            continue;
+        }
+        if !p.widths.is_empty() {
+            // a line of varying width keeps its points
+            let limits: Vec<f64> = p.pts.iter().map(|q| limit(*q)).collect();
+            if limits.iter().any(|v| *v < p.speed) {
+                p.limits = limits;
+            }
+            continue;
+        }
+        let (mut pts, mut limits): (Vec<P>, Vec<f64>) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        let segments = if p.closed { n } else { n - 1 };
+        for i in 0..segments {
+            let (a, b) = (p.pts[i], p.pts[(i + 1) % n]);
+            let la = limit(a);
+            pts.push(a);
+            limits.push(la);
+            let steps = dist(a, b).ceil() as usize;
+            let at = |k: usize| {
+                let t = k as f64 / steps as f64;
+                [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+            };
+            let (mut last, mut pushed) = (la, 0);
+            for k in 1..steps {
+                let lq = limit(at(k));
+                if lq != last {
+                    // a point on each side of the change: the stretch before it keeps its speed
+                    if pushed + 1 < k {
+                        pts.push(at(k - 1));
+                        limits.push(last);
+                    }
+                    pts.push(at(k));
+                    limits.push(lq);
+                    (last, pushed) = (lq, k);
+                }
+            }
+        }
+        if !p.closed {
+            pts.push(p.pts[n - 1]);
+            limits.push(limit(p.pts[n - 1]));
+        }
+        if limits.iter().any(|v| *v < p.speed) {
+            p.pts = pts;
+            p.limits = limits;
+        }
+    }
 }
 
 /// Pick the bridge direction that gives the shortest unsupported spans.
@@ -671,7 +900,7 @@ pub fn support_regions(regions: &[Region], obstacles: &[Region], stack: &LayerSt
 /// Tree branches: a loop around each, hollow like Bambu Studio's organic trees, with the
 /// second loops and ribs the tree planned. The first layer is filled for grip on the plate.
 fn tree_paths(sup: &SupportLayer, first: bool, w: f64, h: f64, v: f64, object: usize) -> Vec<Path> {
-    let path = |pts: Vec<P>, closed: bool| Path { feature: Feature::Support, pts, closed, width: w, flow: 1.0, speed: v, object, widths: Vec::new() };
+    let path = |pts: Vec<P>, closed: bool| Path { feature: Feature::Support, pts, closed, width: w, flow: 1.0, speed: v, object, widths: Vec::new(), limits: Vec::new() };
     let mut out: Vec<Path> = if first { poly::offset(&sup.body, -w / 2.0).into_iter().flatten().filter(|c| c.len() >= 3).map(|c| path(c, true)).collect() } else { sup.loops.iter().map(|c| path(c.clone(), true)).collect() };
     out.extend(sup.walls.iter().filter(|c| c.len() >= 3).map(|c| path(c.clone(), true)));
     out.extend(sup.ribs.iter().filter(|r| r.len() >= 2).map(|r| path(r.clone(), false)));
@@ -693,8 +922,15 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
             let h = stack.heights[l];
             let mut out = Vec::new();
             for (oi, o) in objects.iter().enumerate() {
+                let s = o.at(stack, l);
+                // what the walls rest on: the whole object a layer down, all its bodies
+                let below = (l > 0 && s.overhang_slowdown).then(|| Below::new(&o.cover.unwrap_or(o.regions)[l - 1]));
                 for shape in &o.regions[l] {
-                    out.push(walls_for_shape(shape, l, h, o.at(stack, l), oi));
+                    let mut isl = walls_for_shape(shape, l, h, s, oi);
+                    if let Some(below) = &below {
+                        slow_overhangs(&mut isl.walls, below, s);
+                    }
+                    out.push(isl);
                 }
             }
             out
@@ -795,7 +1031,8 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                     };
                     let shell_top = cover_above.map(|c| poly::difference(infill, &c)).unwrap_or_default();
                     let shell_bot = cover_below.map(|c| poly::difference(infill, &c)).unwrap_or_default();
-                    let mut shell = poly::union(&shell_top, &shell_bot);
+                    let shell = poly::union(&shell_top, &shell_bot);
+                    let mut slope: Region = Vec::new();
                     if s.ensure_vertical_shell_thickness && !inside.is_empty() {
                         // Solid too where one of those layers has only a wall over (under) this
                         // spot: on a slope the walls step sideways and would leave the shell one
@@ -820,11 +1057,13 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                         let sp = SliceSettings::spacing(s.solid_infill_width, stack.heights[l]) * 1.05;
                         let (thin, gap) = (0.325 * sp, 0.6 * sp);
                         let band = poly::offset(&poly::offset(&poly::offset(&band, -thin), thin + gap), -gap);
-                        shell = poly::union(&shell, &poly::intersection(&band, infill));
+                        // what the ordinary shells and surfaces leave of it gets loops of its own
+                        let rest = poly::difference(&poly::intersection(&band, infill), &poly::union(&shell, &poly::union(&top, &bottom)));
+                        slope = poly::drop_small(rest, s.solid_infill_width * s.solid_infill_width);
                     }
                     let internal_solid = poly::drop_small(poly::difference(&poly::difference(&shell, &top), &bottom), min_area);
-                    let sparse = poly::drop_small(poly::difference(infill, &poly::union(&shell, &poly::union(&top, &bottom))), min_area);
-                    Fill { top, bottom, internal_solid, sparse }
+                    let sparse = poly::drop_small(poly::difference(infill, &poly::union(&poly::union(&shell, &slope), &poly::union(&top, &bottom))), min_area);
+                    Fill { top, bottom, internal_solid, slope, sparse }
                 })
                 .collect()
         })
@@ -874,7 +1113,7 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                 }
                 let mut paths: Vec<Path> = Vec::new();
                 if !isl.infill_area.is_empty() {
-                    let Fill { top, bottom, internal_solid, sparse } = fill;
+                    let Fill { top, bottom, internal_solid, sparse, .. } = fill;
                     let w_s = if first { s.first_layer_width } else { s.solid_infill_width };
                     let w_t = s.top_surface_width;
                     let w_sp = if first { s.first_layer_width } else { s.infill_width };
@@ -896,18 +1135,18 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                             }
                             InfillPattern::Gyroid => {
                                 for pts in gyroid::lines(sparse, stack.tops[l], sp, s.infill_density) {
-                                    paths.push(Path { feature: Feature::SparseInfill, pts, closed: false, width: w_sp, flow: 1.0, speed: v, object: isl.object, widths: Vec::new() });
+                                    paths.push(Path { feature: Feature::SparseInfill, pts, closed: false, width: w_sp, flow: 1.0, speed: v, object: isl.object, widths: Vec::new(), limits: Vec::new() });
                                 }
                             }
                             InfillPattern::HilbertCurve => {
                                 for pts in hilbert::lines(sparse, sp, s.infill_density) {
-                                    paths.push(Path { feature: Feature::SparseInfill, pts, closed: false, width: w_sp, flow: 1.0, speed: v, object: isl.object, widths: Vec::new() });
+                                    paths.push(Path { feature: Feature::SparseInfill, pts, closed: false, width: w_sp, flow: 1.0, speed: v, object: isl.object, widths: Vec::new(), limits: Vec::new() });
                                 }
                             }
                             InfillPattern::Lightning => {
                                 let own = lightning.get(isl.object).and_then(|o| o.get(l)).map(Vec::as_slice).unwrap_or_default();
                                 for pts in poly::clip_lines_inside(own, sparse).into_iter().filter(|p| p.len() >= 2) {
-                                    paths.push(Path { feature: Feature::SparseInfill, pts, closed: false, width: w_sp, flow: 1.0, speed: v, object: isl.object, widths: Vec::new() });
+                                    paths.push(Path { feature: Feature::SparseInfill, pts, closed: false, width: w_sp, flow: 1.0, speed: v, object: isl.object, widths: Vec::new(), limits: Vec::new() });
                                 }
                             }
                             InfillPattern::Concentric => {
@@ -917,7 +1156,7 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                                 while !ring.is_empty() && guard < 500 {
                                     for sh in &ring {
                                         for c in sh {
-                                            paths.push(Path { feature: Feature::SparseInfill, pts: c.clone(), closed: true, width: w_sp, flow: 1.0, speed: v, object: isl.object, widths: Vec::new() });
+                                            paths.push(Path { feature: Feature::SparseInfill, pts: c.clone(), closed: true, width: w_sp, flow: 1.0, speed: v, object: isl.object, widths: Vec::new(), limits: Vec::new() });
                                         }
                                     }
                                     ring = poly::offset(&ring, -spacing);
@@ -951,6 +1190,9 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                         let a = bridge_angle(&over_sparse, 1.0);
                         let v = cap_speed(s, s.bridge_speed, w_s, h);
                         paths.extend(fill_paths(&over_sparse, Feature::Bridge, a, SliceSettings::spacing(w_s, h), w_s, v, 1.0, isl.object, 0.0));
+                    }
+                    if !fill.slope.is_empty() {
+                        paths.extend(slope_loops(&fill.slope, w_s, h, if first { v_first } else { s.vertical_shell_speed }, s, isl.object));
                     }
                     if !internal_solid.is_empty() {
                         let v = cap_speed(s, if first { v_first } else { s.solid_infill_speed }, w_s, h);
@@ -1081,9 +1323,9 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
             for k in 0..loops {
                 let rings: Vec<Contour> = poly::offset(&outer, gap + w / 2.0 + k as f64 * sp).into_iter().filter_map(|s| s.into_iter().next()).collect();
                 if keepout.is_empty() {
-                    brim.extend(rings.into_iter().map(|c| Path { feature: Feature::Brim, pts: c, closed: true, width: w, flow: 1.0, speed, object: 0, widths: Vec::new() }));
+                    brim.extend(rings.into_iter().map(|c| Path { feature: Feature::Brim, pts: c, closed: true, width: w, flow: 1.0, speed, object: 0, widths: Vec::new(), limits: Vec::new() }));
                 } else {
-                    brim.extend(poly::clip_loops_outside(&rings, &keepout).into_iter().map(|c| Path { feature: Feature::Brim, pts: c, closed: false, width: w, flow: 1.0, speed, object: 0, widths: Vec::new() }));
+                    brim.extend(poly::clip_loops_outside(&rings, &keepout).into_iter().map(|c| Path { feature: Feature::Brim, pts: c, closed: false, width: w, flow: 1.0, speed, object: 0, widths: Vec::new(), limits: Vec::new() }));
                 }
             }
             taken = poly::union(&taken, &poly::offset(&outer, gap + bw + w / 2.0));
@@ -1111,7 +1353,7 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
             let ring = poly::offset(&poly::offset(&outer, base + w / 2.0 + k as f64 * sp + 3.0), -3.0);
             for s in ring {
                 if let Some(c) = s.first() {
-                    skirt.push(Path { feature: Feature::Brim, pts: c.clone(), closed: true, width: w, flow: 1.0, speed: cap_speed(global, global.first_layer_speed, w, stack.heights[0]), object: 0, widths: Vec::new() });
+                    skirt.push(Path { feature: Feature::Brim, pts: c.clone(), closed: true, width: w, flow: 1.0, speed: cap_speed(global, global.first_layer_speed, w, stack.heights[0]), object: 0, widths: Vec::new(), limits: Vec::new() });
                 }
             }
         }
@@ -1199,10 +1441,58 @@ mod tests {
         let (with, without) = (run(&on), run(&off));
         let l = 75;
         assert!(solid_mm(&without[l]) < 1.0, "{}", solid_mm(&without[l]));
-        // a ring about 130 mm round and two lines wide
-        assert!(solid_mm(&with[l]) > 200.0, "{}", solid_mm(&with[l]));
+        // a ring about 130 mm round and up to two lines wide: one wide line or two side by side
+        let area: f64 = with[l].paths.iter().filter(|p| p.feature == Feature::SolidInfill).map(|p| p.length() * p.width).sum();
+        assert!(solid_mm(&with[l]) > 120.0 && area > 50.0, "{} mm, {area} mm²", solid_mm(&with[l]));
         // a narrow band behind a slope is not a bridge
         assert!(!with[l].paths.iter().any(|p| p.feature == Feature::Bridge));
+    }
+
+    #[test]
+    fn the_fill_behind_a_slope_follows_the_wall() {
+        let mut cone = shapes::cylinder(30.0, 30.0 - 30.0 / 60f32.to_radians().tan(), 30.0, Some(96), Default::default(), Default::default()).unwrap();
+        cone.translate(Vec3::new(100.0, 100.0, 0.0));
+        let stack = LayerStack::new(30.0, 0.2, 0.2);
+        let (regions, _) = slice_mesh(&cone, &stack.cut_planes());
+        let s = SliceSettings::default();
+        let layers = plan(&[PlannerObject { regions: &regions, settings: &s, cover: None, support: false, interface_object: None, ranges: &[] }], &stack, &s);
+        let solid: Vec<&Path> = layers[75].paths.iter().filter(|p| p.feature == Feature::SolidInfill).collect();
+        assert!(!solid.is_empty());
+        for p in solid {
+            // loops round the cone at the shell's own speed, not a zig-zag across the band:
+            // no turn sharper than a right angle
+            assert!(p.length() > 40.0 && p.speed <= s.vertical_shell_speed + 1e-9, "{} mm at {}", p.length(), p.speed);
+            for w in p.pts.windows(3) {
+                let (a, b, c) = (w[0], w[1], w[2]);
+                let dot = (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]);
+                assert!(dot > 0.0, "sharp turn at {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn walls_slow_down_over_an_overhang() {
+        let outer = |mesh: &only3d_geom::Mesh, s: &SliceSettings| {
+            let stack = LayerStack::new(10.0, 0.2, 0.2);
+            let (regions, _) = slice_mesh(mesh, &stack.cut_planes());
+            let layers = plan(&[PlannerObject { regions: &regions, settings: s, cover: None, support: false, interface_object: None, ranges: &[] }], &stack, s);
+            layers[25].paths.iter().find(|p| p.feature == Feature::OuterWall).cloned().unwrap()
+        };
+        let at = |mut m: only3d_geom::Mesh| {
+            m.translate(Vec3::new(100.0, 100.0, 0.0));
+            m
+        };
+        let s = SliceSettings::default();
+        // a funnel that widens 0.3 mm a layer: 0.7 of the outer wall's width hangs in the air
+        let funnel = at(shapes::cylinder(10.0, 25.0, 10.0, Some(96), Default::default(), Default::default()).unwrap());
+        let wall = outer(&funnel, &s);
+        assert_eq!(wall.limits.len(), wall.pts.len());
+        assert!(wall.limits.iter().all(|v| *v == s.overhang_speeds[2]), "{:?}", &wall.limits[..4]);
+        assert_eq!(wall.segment_speed(1), 30.0);
+        // switched off, and on a straight wall, nothing slows down
+        assert!(outer(&funnel, &SliceSettings { overhang_slowdown: false, ..Default::default() }).limits.is_empty());
+        let post = at(shapes::cylinder(10.0, 10.0, 10.0, Some(96), Default::default(), Default::default()).unwrap());
+        assert!(outer(&post, &s).limits.is_empty());
     }
 
     #[test]
