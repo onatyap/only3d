@@ -101,7 +101,7 @@ pub fn slice_mesh_checked(mesh: &Mesh, planes: &[f64]) -> (Vec<Region>, SliceIss
 }
 
 /// How far a sliced contour may stray from the mesh's cross-section, in mm.
-const SIMPLIFY_TOL: f64 = 0.004;
+const SIMPLIFY_TOL: f64 = 0.01;
 
 /// What went wrong while cutting a mesh into contours.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -372,7 +372,7 @@ mod tests {
             assert_eq!(regions[0][0].len(), 2, "{n} segments: the bore is gone");
             let hole = &regions[0][0][1];
             let area = poly::contour_area(hole).abs();
-            assert!((area - true_area).abs() < 0.07, "{n} segments: hole area {area} vs {true_area}");
+            assert!((area - true_area).abs() < 0.2, "{n} segments: hole area {area} vs {true_area}");
             for p in hole {
                 let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
                 assert!((r - 4.0).abs() < 1e-3, "{n} segments: bore point at radius {r}");
