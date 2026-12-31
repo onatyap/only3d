@@ -725,6 +725,14 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
         }
     }
 
+    // What each layer has inside its walls, all objects together: where a neighbouring layer has
+    // none of it, that layer has a wall or nothing there (see `ensure_vertical_shell_thickness`).
+    let inside: Vec<Region> = if objects.iter().any(|o| o.settings.ensure_vertical_shell_thickness) {
+        islands.par_iter().map(|layer| layer.iter().fold(Vec::new(), |acc, isl| poly::union(&acc, &isl.infill_area))).collect()
+    } else {
+        Vec::new()
+    };
+
     // Pass 2: classify infill (solid shells, surfaces, bridges, sparse).
     let fills: Vec<Vec<Fill>> = (0..n)
         .into_par_iter()
@@ -772,7 +780,26 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                     };
                     let shell_top = cover_above.map(|c| poly::difference(infill, &c)).unwrap_or_default();
                     let shell_bot = cover_below.map(|c| poly::difference(infill, &c)).unwrap_or_default();
-                    let shell = poly::union(&shell_top, &shell_bot);
+                    let mut shell = poly::union(&shell_top, &shell_bot);
+                    if s.ensure_vertical_shell_thickness && !inside.is_empty() {
+                        // Solid too where one of those layers has only a wall over (under) this
+                        // spot: on a slope the walls step sideways and would leave the shell one
+                        // wall thick, with sparse infill right behind it.
+                        // (past the first or last layer the ordinary shells cover it)
+                        let mut open = infill.clone();
+                        // one layer fewer each way than the shells, as Bambu Studio counts them
+                        let (lo, hi) = (l.saturating_sub((s.bottom_layers as usize).saturating_sub(1)), (l + (s.top_layers as usize).saturating_sub(1)).min(n - 1));
+                        for j in (lo..=hi).filter(|&j| j != l) {
+                            open = poly::intersection(&open, &inside[j]);
+                        }
+                        let band = poly::difference(infill, &open);
+                        // without slivers thinner than two thirds of a line, and with gaps too
+                        // narrow for sparse infill closed
+                        let sp = SliceSettings::spacing(s.solid_infill_width, stack.heights[l]) * 1.05;
+                        let (thin, gap) = (0.325 * sp, 0.6 * sp);
+                        let band = poly::offset(&poly::offset(&poly::offset(&band, -thin), thin + gap), -gap);
+                        shell = poly::union(&shell, &poly::intersection(&band, infill));
+                    }
                     let internal_solid = poly::drop_small(poly::difference(&poly::difference(&shell, &top), &bottom), min_area);
                     let sparse = poly::drop_small(poly::difference(infill, &poly::union(&shell, &poly::union(&top, &bottom))), min_area);
                     Fill { top, bottom, internal_solid, sparse }
@@ -876,6 +903,27 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                                 }
                             }
                         }
+                    }
+                    // The first solid layer over sparse infill spans from infill line to infill
+                    // line: wide patches of it print as a bridge (slow, fan on, along the shortest
+                    // span). Bands narrower than 3 mm, as behind a slope, stay solid infill.
+                    let mut over_sparse: Region = Vec::new();
+                    if !first && !internal_solid.is_empty() {
+                        let under: Region = fills[l - 1].iter().fold(Vec::new(), |acc, f| poly::union(&acc, &f.sparse));
+                        let hang = poly::intersection(internal_solid, &under);
+                        over_sparse = poly::drop_small(poly::intersection(&poly::offset(&poly::offset(&hang, -1.5), 1.5 + w_s), internal_solid), 9.0);
+                    }
+                    let on_solid;
+                    let internal_solid = if over_sparse.is_empty() {
+                        internal_solid
+                    } else {
+                        on_solid = poly::difference(internal_solid, &over_sparse);
+                        &on_solid
+                    };
+                    if !over_sparse.is_empty() {
+                        let a = bridge_angle(&over_sparse, 1.0);
+                        let v = cap_speed(s, s.bridge_speed, w_s, h);
+                        paths.extend(fill_paths(&over_sparse, Feature::Bridge, a, SliceSettings::spacing(w_s, h), w_s, v, 1.0, isl.object, 0.0));
                     }
                     if !internal_solid.is_empty() {
                         let v = cap_speed(s, if first { v_first } else { s.solid_infill_speed }, w_s, h);
@@ -1076,6 +1124,44 @@ mod tests {
     }
     use glam::Vec3;
     use only3d_geom::shapes;
+
+    fn solid_mm(layer: &LayerPlan) -> f64 {
+        layer.paths.iter().filter(|p| p.feature == Feature::SolidInfill).map(|p| p.pts.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>()).sum()
+    }
+
+    #[test]
+    fn slopes_get_a_full_shell_behind_their_walls() {
+        // a 60° cone, 30 mm tall: halfway up, the walls of the layers above step 0.12 mm inwards
+        // per layer, so four of them still leave a band of sparse infill right behind the walls
+        let mut cone = shapes::cylinder(30.0, 30.0 - 30.0 / 60f32.to_radians().tan(), 30.0, Some(96), Default::default(), Default::default()).unwrap();
+        cone.translate(Vec3::new(100.0, 100.0, 0.0));
+        let stack = LayerStack::new(30.0, 0.2, 0.2);
+        let (regions, _) = slice_mesh(&cone, &stack.cut_planes());
+        let on = SliceSettings::default();
+        let off = SliceSettings { ensure_vertical_shell_thickness: false, ..Default::default() };
+        let run = |s: &SliceSettings| plan(&[PlannerObject { regions: &regions, settings: s, cover: None, support: false, interface_object: None, ranges: &[] }], &stack, s);
+        let (with, without) = (run(&on), run(&off));
+        let l = 75;
+        assert!(solid_mm(&without[l]) < 1.0, "{}", solid_mm(&without[l]));
+        // a ring about 130 mm round and two lines wide
+        assert!(solid_mm(&with[l]) > 200.0, "{}", solid_mm(&with[l]));
+        // a narrow band behind a slope is not a bridge
+        assert!(!with[l].paths.iter().any(|p| p.feature == Feature::Bridge));
+    }
+
+    #[test]
+    fn first_solid_layer_over_sparse_infill_is_a_bridge() {
+        let mut block = shapes::cuboid(Vec3::new(40.0, 40.0, 10.0)).unwrap();
+        block.translate(Vec3::new(100.0, 100.0, 0.0));
+        let stack = LayerStack::new(10.0, 0.2, 0.2);
+        let (regions, _) = slice_mesh(&block, &stack.cut_planes());
+        let s = SliceSettings::default();
+        let layers = plan(&[PlannerObject { regions: &regions, settings: &s, cover: None, support: false, interface_object: None, ranges: &[] }], &stack, &s);
+        let bridged: Vec<usize> = layers.iter().filter(|l| l.paths.iter().any(|p| p.feature == Feature::Bridge)).map(|l| l.index).collect();
+        // 50 layers, the top `top_layers` are shell: the lowest of them lies on sparse infill
+        assert_eq!(bridged, vec![50 - s.top_layers as usize]);
+        assert!(solid_mm(&layers[bridged[0]]) < 200.0 && solid_mm(&layers[bridged[0] + 1]) > 2000.0);
+    }
 
     #[test]
     fn solid_fill_around_a_hole_is_two_zigzags() {

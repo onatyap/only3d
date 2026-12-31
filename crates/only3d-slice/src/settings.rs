@@ -297,6 +297,10 @@ pub struct SliceSettings {
     /// Travel around holes and notches along their walls instead of across them (Bambu Studio's
     /// `reduce_crossing_wall`).
     pub avoid_crossing_walls: bool,
+    /// Fill solid where the walls of the layers above or below do not sit over this layer's
+    /// walls, so a sloped surface keeps a full shell (Bambu Studio's
+    /// `ensure_vertical_shell_thickness`).
+    pub ensure_vertical_shell_thickness: bool,
     /// The most a detour may add to a travel, mm; a longer one goes straight. 0 = no limit
     /// (Bambu Studio's `max_travel_detour_distance`).
     pub max_travel_detour: f64,
@@ -399,6 +403,7 @@ impl Default for SliceSettings {
             z_hop: 0.4,
             wipe_distance: 1.0,
             avoid_crossing_walls: false,
+            ensure_vertical_shell_thickness: true,
             max_travel_detour: 0.0,
             extruder: 1,
         }
@@ -685,6 +690,7 @@ pub fn catalog() -> Vec<SettingInfo> {
         s("retract_min_travel", "Minimum travel for retraction", "retraction", "number", "mm", 0.0, 10.0, 0.5, "", true),
         s("z_hop", "Z hop", "retraction", "number", "mm", 0.0, 2.0, 0.05, "Lift the nozzle on travel to avoid scuffing tops.", false),
         s("wipe_distance", "Wipe distance", "retraction", "number", "mm", 0.0, 5.0, 0.1, "", true),
+        b("ensure_vertical_shell_thickness", "Ensure vertical shell thickness", "strength", "On slopes the walls of one layer do not sit on the walls of the next. Fill solid there, under and over the walls of the top_layers above and bottom_layers below, so the shell is as thick as on flat faces (Bambu Studio does the same). Off saves material on organic shapes and leaves thin spots behind slopes.", false),
         b("avoid_crossing_walls", "Avoid crossing walls", "retraction", "Travel around holes and notches along their walls instead of across them, so a hollow part gets fewer strings inside (PETG, TPU). Travels get longer.", false),
         s("max_travel_detour", "Maximum travel detour", "retraction", "number", "mm", 0.0, 1000.0, 5.0, "With avoid_crossing_walls: a detour that adds more than this goes straight across instead. 0 = no limit.", true),
         s("flow_ratio", "Flow ratio", "filament", "number", "", 0.8, 1.2, 0.005, "Extrusion multiplier from flow calibration.", false),
