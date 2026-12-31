@@ -852,7 +852,11 @@ pub fn read_trays(raw: &Value) -> Vec<TrayReading> {
     // The AMS's own bit masks (hex) say which slots hold filament and which it is still reading.
     // They are sent whole, while tray fields merge across reports, so a slot emptied by a partial
     // report can still carry its old filament.
-    let bits = |key: &str| p.get("ams").and_then(|a| a.get(key)).and_then(|v| v.as_str()).and_then(|s| u64::from_str_radix(s.trim(), 16).ok());
+    // Read as the status does (`only3d_bambu` `hex_int`): a hex string, with or without "0x", or a number.
+    let bits = |key: &str| {
+        let v = p.get("ams").and_then(|a| a.get(key))?;
+        v.as_str().map_or_else(|| v.as_u64(), |s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+    };
     let (exist, reading) = (bits("tray_exist_bits"), bits("tray_reading_bits"));
     let bit = |ams_id: u32, slot_id: u32| only3d_bambu::TrayRef { ams_id, slot_id }.mask_bit().map(|b| 1u64 << b);
     let mut out = Vec::new();
@@ -1609,6 +1613,12 @@ mod tests {
             "vir_slot": [{"id": "254", "tray_type": "", "tray_uuid": "00000000000000000000000000000000"}]}});
         let trays = read_trays(&raw);
         assert!(!trays.iter().any(|t| t.ams_id == 0 && t.slot == 2), "a slot mid-read is left out");
+        // the masks read the same as a number or with "0x", as they do for printer_status
+        let mut numeric = raw.clone();
+        numeric["print"]["ams"]["tray_exist_bits"] = json!(8);
+        numeric["print"]["ams"]["tray_reading_bits"] = json!("0x4");
+        let loaded = |ts: &[TrayReading]| ts.iter().map(|t| (t.slot, t.loaded)).collect::<Vec<_>>();
+        assert_eq!(loaded(&read_trays(&numeric)), loaded(&trays));
         assert!(!trays.iter().find(|t| t.ams_id == 0 && t.slot == 0).unwrap().loaded);
         let (changes, _) = sync_from_trays(&s, &db, &trays, None).unwrap();
         let wood = db.spools(false).unwrap().into_iter().find(|x| x.rfid_uuid.as_deref() == Some("WOOD")).unwrap();
