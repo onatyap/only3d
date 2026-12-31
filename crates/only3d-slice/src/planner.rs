@@ -1003,34 +1003,38 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                     let empty: Region = Vec::new();
                     let above = if l + 1 < n { &cov[l + 1] } else { &empty };
                     let below = if l > 0 { &cov[l - 1] } else { &empty };
-                    let mut cover_above: Option<Region> = None;
-                    for j in 1..=s.top_layers as usize {
-                        let r = if l + j < n { &cov[l + j] } else { &empty };
-                        cover_above = Some(match cover_above {
-                            None => r.clone(),
-                            Some(c) => poly::intersection(&c, r),
-                        });
-                    }
-                    let mut cover_below: Option<Region> = None;
-                    for j in 1..=s.bottom_layers as usize {
-                        let r = if l >= j { &cov[l - j] } else { &empty };
-                        cover_below = Some(match cover_below {
-                            None => r.clone(),
-                            Some(c) => poly::intersection(&c, r),
-                        });
-                    }
+                    // The infill lies inside this layer's outline, so a layer with the very same
+                    // outline (a straight stretch of wall, cut to the same points) takes nothing
+                    // from it: no overlay is run against it, nor twice against the same one.
+                    let here = &cov[l];
+                    let uncovered = |layers: &mut dyn Iterator<Item = Option<usize>>| -> Region {
+                        let mut cover: Option<Region> = None;
+                        let mut last: Option<&Region> = None;
+                        for j in layers {
+                            let r = j.map_or(&empty, |j| &cov[j]);
+                            if r == here || last == Some(r) {
+                                continue;
+                            }
+                            cover = Some(match cover {
+                                None => r.clone(),
+                                Some(c) => poly::intersection(&c, r),
+                            });
+                            last = Some(r);
+                        }
+                        cover.map(|c| poly::difference(infill, &c)).unwrap_or_default()
+                    };
+                    let shell_top = uncovered(&mut (1..=s.top_layers as usize).map(|j| (l + j < n).then_some(l + j)));
+                    let shell_bot = uncovered(&mut (1..=s.bottom_layers as usize).map(|j| l.checked_sub(j)));
                     let min_area = 4.0 * s.solid_infill_width * s.solid_infill_width;
                     // no top (bottom) layers: nothing closes the infill, it is the surface
-                    let top = if s.top_layers == 0 { Vec::new() } else { poly::drop_small(poly::difference(infill, above), min_area) };
-                    let bottom = if s.bottom_layers == 0 {
+                    let top = if s.top_layers == 0 || above == here { Vec::new() } else { poly::drop_small(poly::difference(infill, above), min_area) };
+                    let bottom = if s.bottom_layers == 0 || (!first && below == here) {
                         Vec::new()
                     } else if first {
                         infill.clone()
                     } else {
                         poly::drop_small(poly::difference(infill, below), min_area)
                     };
-                    let shell_top = cover_above.map(|c| poly::difference(infill, &c)).unwrap_or_default();
-                    let shell_bot = cover_below.map(|c| poly::difference(infill, &c)).unwrap_or_default();
                     let shell = poly::union(&shell_top, &shell_bot);
                     let mut slope: Region = Vec::new();
                     if s.ensure_vertical_shell_thickness && !inside.is_empty() {
@@ -1043,23 +1047,33 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                         let (lo, hi) = (l.saturating_sub((s.bottom_layers as usize).saturating_sub(1)), (l + (s.top_layers as usize).saturating_sub(1)).min(n - 1));
                         // Only what lies over this island counts. Against the whole plate every
                         // island paid for every other object's outline, on each of these layers.
+                        // A layer with the same infill there as this one, or as the layer just
+                        // taken, changes nothing and is passed over.
                         let bb = region_box(infill);
+                        let near = |j: usize| inside[j].iter().filter(move |sh| boxes_touch(bb, contour_box(&sh[0])));
+                        let mut last: Option<usize> = None;
                         for j in (lo..=hi).filter(|&j| j != l) {
                             if open.is_empty() {
                                 break;
                             }
-                            let near: Region = inside[j].iter().filter(|sh| boxes_touch(bb, contour_box(&sh[0]))).cloned().collect();
-                            open = poly::intersection(&open, &near);
+                            if near(j).eq(near(l)) || last.is_some_and(|k| near(j).eq(near(k))) {
+                                continue;
+                            }
+                            open = poly::intersection(&open, &near(j).cloned().collect());
+                            last = Some(j);
                         }
-                        let band = poly::difference(infill, &open);
-                        // without slivers thinner than two thirds of a line, and with gaps too
-                        // narrow for sparse infill closed
-                        let sp = SliceSettings::spacing(s.solid_infill_width, stack.heights[l]) * 1.05;
-                        let (thin, gap) = (0.325 * sp, 0.6 * sp);
-                        let band = poly::offset(&poly::offset(&poly::offset(&band, -thin), thin + gap), -gap);
-                        // what the ordinary shells and surfaces leave of it gets loops of its own
-                        let rest = poly::difference(&poly::intersection(&band, infill), &poly::union(&shell, &poly::union(&top, &bottom)));
-                        slope = poly::drop_small(rest, s.solid_infill_width * s.solid_infill_width);
+                        // (no layer taken: the infill is as it was, and there is no band)
+                        if last.is_some() {
+                            let band = poly::difference(infill, &open);
+                            // without slivers thinner than two thirds of a line, and with gaps too
+                            // narrow for sparse infill closed
+                            let sp = SliceSettings::spacing(s.solid_infill_width, stack.heights[l]) * 1.05;
+                            let (thin, gap) = (0.325 * sp, 0.6 * sp);
+                            let band = poly::offset(&poly::offset(&poly::offset(&band, -thin), thin + gap), -gap);
+                            // what the ordinary shells and surfaces leave of it gets loops of its own
+                            let rest = poly::difference(&poly::intersection(&band, infill), &poly::union(&shell, &poly::union(&top, &bottom)));
+                            slope = poly::drop_small(rest, s.solid_infill_width * s.solid_infill_width);
+                        }
                     }
                     let internal_solid = poly::drop_small(poly::difference(&poly::difference(&shell, &top), &bottom), min_area);
                     let sparse = poly::drop_small(poly::difference(infill, &poly::union(&poly::union(&shell, &slope), &poly::union(&top, &bottom))), min_area);
