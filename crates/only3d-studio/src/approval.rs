@@ -239,6 +239,12 @@ impl Board {
         }
     }
 
+    /// Whether a withdrawal is being kept for a call whose request isn't shown yet.
+    #[cfg(test)]
+    pub(crate) fn keeps_a_withdrawal(&self) -> bool {
+        !self.state().early.is_empty()
+    }
+
     /// Call `call` on `conn` has been answered: a withdrawal kept for it is dropped.
     pub fn call_done(&self, conn: u64, call: &Value) {
         self.state().early.retain(|(c, k, _)| !(*c == conn && k == call));
