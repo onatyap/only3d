@@ -3246,14 +3246,15 @@ fn export_one(s: &mut Studio, path: &std::path::Path, ids: Option<&[String]>, al
         let sl = s.last_slice.clone().expect("sliced");
         let bytes: &[u8] = if lower.ends_with(".gcode") { sl.result.gcode.as_bytes() } else { &sl.package };
         std::fs::write(path, bytes).map_err(|e| ToolError::new("io_error", format!("{}: {e}", path.display()), "check the folder exists"))?;
-        // register the export so a later print of this file (from Bambu Studio/Handy) traces back here
+        // note the export (not a print: it takes no print number) so that a later print of this
+        // file from Bambu Studio or Handy traces back here
         let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("").trim_end_matches(".gcode.3mf").trim_end_matches(".gcode").to_string();
         let slots: Vec<u32> = if sl.result.stats.filaments.len() > 1 { sl.result.stats.filaments.iter().map(|f| f.0 as u32 + 1).collect() } else { s.evaluated()?.iter().find(|o| !o.hidden).map(|o| vec![o.filament]).unwrap_or_default() };
         let trays: Vec<(u32, i32)> = slots.iter().filter_map(|k| crate::spools::spool_for_slot(&s.project, *k as usize - 1).and_then(|sp| sp.location).and_then(|l| crate::spools::location_tray(&l)).map(|t| (*k, t))).collect();
         let _ = crate::spools::forget_exports(&stem);
         let traced = crate::spools::record_print(s, "EXPORTED", &stem, path.file_name().and_then(|n| n.to_str()), None, None, &trays, false).ok();
         let (summary, data) = slice_summary(&sl);
-        return Ok(ToolOutput::text(format!("Wrote {} ({} KB).{} {}", path.display(), bytes.len() / 1024, traced.as_ref().map(|p| format!(" Registered as {p} (traced when it prints)." )).unwrap_or_default(), summary)).with_data(json!({"path": path, "bytes": bytes.len(), "slice": data, "print_id": traced})));
+        return Ok(ToolOutput::text(format!("Wrote {} ({} KB).{} {}", path.display(), bytes.len() / 1024, traced.as_ref().map(|p| format!(" No print is recorded; if a printer runs this file, the print traces back to this project (export {p}).")).unwrap_or_default(), summary)).with_data(json!({"path": path, "bytes": bytes.len(), "slice": data, "export_id": traced})));
     }
     if all_plates && (lower.ends_with(".scad") || lower.ends_with(".png")) {
         return Err(ToolError::new("one_plate", "this format covers one plate", "use each: \"plate\" for one file per plate"));
