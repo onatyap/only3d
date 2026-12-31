@@ -776,7 +776,14 @@ pub fn check(project: &Project, objs: &[EvaluatedObject], bed: &Bed) -> Vec<Find
                 "not_watertight",
                 id,
                 format!("'{}' is not watertight ({} open edges, {} non-manifold, {} flipped)", o.id, r.boundary_edges, r.non_manifold_edges, r.flipped_edges),
-                "the slicer may misread walls; for an imported or generated file, import_file with repair: true mends it, otherwise rebuild from primitives",
+                // a file that was already repaired has only what repair would not guess at
+                if project.objects.iter().any(|p| p.id == o.id && matches!(p.shape.shape, crate::Shape::Import { repair: true, .. })) {
+                    "repair already mended what it safely could; a few leftover edges usually slice cleanly, so slice and look for an open-contour warning, or fix the file in a mesh editor"
+                } else if r.boundary_edges > 0 {
+                    "the slicer may misread walls; for an imported or generated file, import_file with repair: true stitches seams and closes holes, otherwise rebuild from primitives"
+                } else {
+                    "the slicer may misread walls; edges shared by three or more faces mean overlapping or touching bodies: for an imported file try repair: true, otherwise union the parts"
+                },
             );
         }
         if r.components > 1 {
