@@ -278,10 +278,10 @@ pub struct Evaluator {
     /// Extra mm on every `hole` without its own `fit` (the calibrated fit for this printer and
     /// filament; 0 until calibrated). Changing it clears the cache.
     pub fit_mm: f64,
-    /// Loaded model files by path and OpenSCAD variables, with the file's modification time.
-    imports: HashMap<(PathBuf, String), (std::time::SystemTime, Arc<Vec<only3d_geom::io::ImportedObject>>)>,
+    /// Loaded model files by path and OpenSCAD variables, with the file's stamp.
+    imports: HashMap<(PathBuf, String), (FileStamp, Arc<Vec<only3d_geom::io::ImportedObject>>)>,
     /// The customizer variables of .scad files.
-    scad_vars: HashMap<PathBuf, (std::time::SystemTime, Arc<Vec<crate::scad::ScadVar>>)>,
+    scad_vars: HashMap<PathBuf, (FileStamp, Arc<Vec<crate::scad::ScadVar>>)>,
     /// Where generator scripts run, and which the user has added.
     pub generators: crate::generator::Host,
     pub stats: EvalStats,
@@ -311,7 +311,12 @@ impl Evaluator {
     pub fn eval(&mut self, node: &Node, params: &Params) -> Result<Arc<Mesh>, ModelError> {
         let key = {
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            serde_json::to_string(node).unwrap_or_default().hash(&mut h);
+            let json = serde_json::to_string(node).unwrap_or_default();
+            json.hash(&mut h);
+            // an imported file is part of the shape: when it changes on disk, so does the key
+            if json.contains("\"import\"") {
+                import_stamps(node, &self.base_dir, &mut h);
+            }
             for (k, v) in params {
                 k.hash(&mut h);
                 v.to_bits().hash(&mut h);
@@ -567,8 +572,7 @@ impl Evaluator {
     /// variables set (numbers may be expressions over the project parameters).
     pub fn load_file_with(&mut self, path: &str, vars: &BTreeMap<String, serde_json::Value>, params: &Params) -> Result<Arc<Vec<only3d_geom::io::ImportedObject>>, ModelError> {
         let full = resolve_path(&self.base_dir, path);
-        let meta = std::fs::metadata(&full).map_err(|e| ModelError::Import { path: full.display().to_string(), message: e.to_string() })?;
-        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let mtime = file_stamp(&full).map_err(|e| ModelError::Import { path: full.display().to_string(), message: e.to_string() })?;
         let scad = crate::scad::is_scad(&full);
         let script = crate::generator::is_script(&full);
         if !scad && !script && !vars.is_empty() {
@@ -609,7 +613,7 @@ impl Evaluator {
     /// manifest's parameters, else its top-level assignments), cached by modification time.
     pub fn scad_vars(&mut self, path: &str) -> Result<Arc<Vec<crate::scad::ScadVar>>, ModelError> {
         let full = resolve_path(&self.base_dir, path);
-        let mtime = std::fs::metadata(&full).and_then(|m| m.modified()).map_err(|e| ModelError::Import { path: full.display().to_string(), message: e.to_string() })?;
+        let mtime = file_stamp(&full).map_err(|e| ModelError::Import { path: full.display().to_string(), message: e.to_string() })?;
         if let Some((t, v)) = self.scad_vars.get(&full) {
             if *t == mtime {
                 return Ok(v.clone());
@@ -764,6 +768,27 @@ impl Evaluator {
             });
         }
         Ok(m)
+    }
+}
+
+/// What tells one version of a file from the next: its modification time and its length (a
+/// file rewritten within one tick of the clock keeps its time).
+type FileStamp = (std::time::SystemTime, u64);
+
+fn file_stamp(full: &Path) -> std::io::Result<FileStamp> {
+    let meta = std::fs::metadata(full)?;
+    Ok((meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len()))
+}
+
+/// Hash the stamp of every file `node` imports, so a mesh cached for a shape is not reused once
+/// one of its files has been edited or replaced. A missing file hashes as such: evaluating it
+/// reports the error.
+pub(crate) fn import_stamps(node: &Node, base: &Path, h: &mut impl Hasher) {
+    match &node.shape {
+        Shape::Import { path, .. } => file_stamp(&resolve_path(base, path)).ok().hash(h),
+        Shape::Union { children } | Shape::Difference { children } | Shape::Intersection { children } | Shape::Hull { children } => children.iter().for_each(|c| import_stamps(c, base, h)),
+        Shape::Shell { child, .. } | Shape::Array { child, .. } | Shape::Polar { child, .. } | Shape::PushPull { child, .. } => import_stamps(child, base, h),
+        _ => {}
     }
 }
 

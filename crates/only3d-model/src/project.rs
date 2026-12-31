@@ -466,6 +466,19 @@ impl Project {
         (2..).map(|i| format!("{base}_{i}")).find(|c| self.object(c).is_none()).unwrap()
     }
 
+    /// A value that changes when a file this project imports is edited, replaced, removed or
+    /// comes back (paths relative to `base_dir`); `None` when nothing is imported.
+    pub fn files_stamp(&self, base_dir: &std::path::Path) -> Option<u64> {
+        use std::hash::Hasher;
+        let shapes = || self.objects.iter().flat_map(|o| std::iter::once(&o.shape).chain(o.parts.iter().map(|p| &p.shape))).chain(self.assembly.iter().flat_map(|a| a.reference.iter().map(|r| &r.shape)));
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let empty = h.finish();
+        for shape in shapes() {
+            crate::shape::import_stamps(shape, base_dir, &mut h);
+        }
+        Some(h.finish()).filter(|v| *v != empty)
+    }
+
     /// Evaluate one object to a placed world mesh.
     pub fn evaluate_object(&self, o: &Object, ev: &mut Evaluator, bed: &Bed) -> Result<EvaluatedObject, ModelError> {
         let local = ev.eval(&o.shape, &self.params).map_err(|e| ModelError::At { path: format!("objects[{}].shape", o.id), source: Box::new(e) })?;
