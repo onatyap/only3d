@@ -145,6 +145,8 @@ pub struct Studio {
     pub update_told: bool,
     /// Agent requests waiting for the user's answer, so they can be listed and withdrawn.
     pub approvals: approval::Board,
+    /// The imported files' stamp (`Project::files_stamp`) and the revision it was read at.
+    files_seen: (u64, Option<u64>),
     evaluated: Option<(u64, Arc<Vec<EvaluatedObject>>)>,
     /// The active plate's share of `evaluated`, keyed by (revision, plate).
     evaluated_plate: Option<(u64, u32, Arc<Vec<EvaluatedObject>>)>,
@@ -190,6 +192,7 @@ impl Studio {
             last_start: None,
             update_told: false,
             approvals: approval::Board::default(),
+            files_seen: (u64::MAX, None),
             evaluated: None,
             evaluated_plate: None,
             fit_cache: None,
@@ -298,8 +301,11 @@ impl Studio {
         self.current_actor = actor;
         let before = if tool.mutates { Some(self.project.clone()) } else { None };
         let saved_before = (self.saved.clone(), self.saved_gen);
-        let rev_before = self.revision;
         let outer = !self.in_call;
+        if outer {
+            self.refresh_files();
+        }
+        let rev_before = self.revision;
         self.in_call = true;
         let mut about = ids_in(&args);
         let args_text: String = match &args {
@@ -395,6 +401,19 @@ impl Studio {
 
     pub fn changed(&mut self, tool: &str) {
         self.touch(self.current_actor, tool);
+    }
+
+    /// Notice imported files that changed on disk since the last call: the project counts as
+    /// changed, so the objects are evaluated again and a slice made from the old file is no
+    /// longer current.
+    fn refresh_files(&mut self) {
+        let stamp = self.project.files_stamp(&self.evaluator.base_dir);
+        let seen = std::mem::replace(&mut self.files_seen, (self.revision, stamp));
+        // a project edit in between has already made a new revision
+        if seen.0 == self.revision && seen.1 != stamp {
+            self.touch(Actor::User, "file_changed");
+            self.files_seen.0 = self.revision;
+        }
     }
 
     /// Mark the project as changed (bumps revision, notifies listeners).

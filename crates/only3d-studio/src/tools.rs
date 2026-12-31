@@ -3808,6 +3808,33 @@ mod tests {
     }
 
     #[test]
+    fn a_file_replaced_on_disk_imports_as_the_new_mesh() {
+        use only3d_geom::{io, shapes, Vec3};
+        let dir = std::env::temp_dir().join(format!("o3d_tools_reimport_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("part.stl");
+        let write = |side: f32| io::save(&f, &[io::ImportedObject::new("part", shapes::cuboid(Vec3::new(side, side, 10.0)).unwrap())]).unwrap();
+        let volume = |s: &mut Studio, id: &str| s.evaluated().unwrap().iter().find(|o| o.id == id).unwrap().report.volume_mm3;
+        write(10.0);
+        let mut s = Studio::new();
+        s.call("import_file", json!({"path": f, "id": "part"}), Actor::Agent).unwrap();
+        assert!((volume(&mut s, "part") - 1000.0).abs() < 1.0);
+        // overwritten at the same path while the object is on the plate: the object follows
+        s.call("slice", json!({}), Actor::Agent).unwrap();
+        let rev = s.revision;
+        write(20.0);
+        let d = s.call("describe", json!({}), Actor::Agent).unwrap();
+        assert!(s.revision > rev, "the slice of the old file is no longer current: {}", d.text);
+        assert!((volume(&mut s, "part") - 4000.0).abs() < 1.0, "an edited file is picked up");
+        // removed, the file replaced, imported again under the same id
+        s.call("remove_object", json!({"ids": ["part"]}), Actor::Agent).unwrap();
+        write(30.0);
+        s.call("import_file", json!({"path": f, "id": "part"}), Actor::Agent).unwrap();
+        assert!((volume(&mut s, "part") - 9000.0).abs() < 1.0, "a re-import reads the file again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn step_files_import_as_solids() {
         let mut s = Studio::new();
         let f = concat!(env!("CARGO_MANIFEST_DIR"), "/../only3d-geom/tests/data/plate_hole.step");
