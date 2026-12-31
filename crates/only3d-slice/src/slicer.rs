@@ -51,9 +51,15 @@ impl LayerStack {
     }
 }
 
-/// Slice a mesh at the given planes. Returns one region per plane plus the number of open
-/// chains that could not be closed across a small gap, which signals a broken mesh.
+/// Slice a mesh at the given planes. Returns one region per plane.
 pub fn slice_mesh(mesh: &Mesh, planes: &[f64]) -> (Vec<Region>, usize) {
+    let (r, issues) = slice_mesh_checked(mesh, planes);
+    (r, issues.open)
+}
+
+/// Slice a mesh at the given planes. Returns one region per plane plus what went wrong: open
+/// chains that could not be closed, and contours that simplifying would have distorted.
+pub fn slice_mesh_checked(mesh: &Mesh, planes: &[f64]) -> (Vec<Region>, SliceIssues) {
     let pos: Vec<[f64; 3]> = mesh.positions.iter().map(|p| [p.x as f64, p.y as f64, p.z as f64]).collect();
     // bucket triangles by the planes they cross: zmin < z <= zmax
     let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); planes.len()];
@@ -67,18 +73,44 @@ pub fn slice_mesh(mesh: &Mesh, planes: &[f64]) -> (Vec<Region>, usize) {
             b.push(ti as u32);
         }
     }
-    let results: Vec<(Region, usize)> = buckets
+    let results: Vec<(Region, usize, usize)> = buckets
         .par_iter()
         .zip(planes.par_iter())
         .map(|(tris, &z)| {
-            let loops = slice_layer(&pos, &mesh.indices, tris, z);
-            let open = loops.1;
-            let region = poly::from_loops(&loops.0.into_iter().map(|c| simplify_closed(&c, 0.01)).collect::<Vec<_>>());
-            (region, open)
+            let (loops, open) = slice_layer(&pos, &mesh.indices, tris, z);
+            let mut distorted_here = 0;
+            let simple: Vec<Contour> = loops
+                .into_iter()
+                .map(|c| {
+                    let s = simplify_closed(&c, SIMPLIFY_TOL);
+                    if distorted(&c, &s) {
+                        // keep the contour as the mesh has it rather than print a wrong one
+                        distorted_here += 1;
+                        c
+                    } else {
+                        s
+                    }
+                })
+                .collect();
+            (poly::from_loops(&simple), open, distorted_here)
         })
         .collect();
     let open = results.iter().map(|r| r.1).sum();
-    (results.into_iter().map(|r| r.0).collect(), open)
+    let distorted = results.iter().map(|r| r.2).sum();
+    (results.into_iter().map(|r| r.0).collect(), SliceIssues { open, distorted })
+}
+
+/// How far a sliced contour may stray from the mesh's cross-section, in mm.
+const SIMPLIFY_TOL: f64 = 0.004;
+
+/// What went wrong while cutting a mesh into contours.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SliceIssues {
+    /// Open chains that could not be closed across a small gap: the mesh is broken.
+    pub open: usize,
+    /// Contours whose simplified outline lost or gained area against the mesh's cross-section
+    /// (a hole or island that would shrink, grow or vanish). They are kept unsimplified.
+    pub distorted: usize,
 }
 
 type Key = (u32, u32);
@@ -202,36 +234,85 @@ fn close_open_chains(mut chains: Vec<Contour>, tol: f64) -> (Vec<Contour>, usize
     (out, dropped)
 }
 
-/// Remove points closer than `tol` to the line through their neighbours (closed contour).
+/// Simplify a closed contour so that it stays within `tol` of the original everywhere
+/// (Douglas-Peucker). The bound is against the original contour, not against the points kept
+/// so far, so a curve made of very short segments keeps its shape: dropping points one at a
+/// time by their distance to the neighbours that are left lets the error add up without limit,
+/// and turns a finely meshed bore into a square.
 pub fn simplify_closed(c: &Contour, tol: f64) -> Contour {
     if c.len() <= 3 {
         return c.clone();
     }
-    let mut out: Vec<P> = Vec::with_capacity(c.len());
+    let mut pts: Vec<P> = Vec::with_capacity(c.len());
     for &p in c {
-        if out.last().is_none_or(|q| dist(*q, p) > 1e-6) {
-            out.push(p);
+        if pts.last().is_none_or(|q| dist(*q, p) > 1e-6) {
+            pts.push(p);
         }
     }
-    let mut changed = true;
-    while changed && out.len() > 3 {
-        changed = false;
-        let mut i = 0;
-        while i < out.len() && out.len() > 3 {
-            let n = out.len();
-            let (a, p, b) = (out[(i + n - 1) % n], out[i], out[(i + 1) % n]);
-            let ab = [b[0] - a[0], b[1] - a[1]];
-            let len = (ab[0] * ab[0] + ab[1] * ab[1]).sqrt();
-            let d = if len < 1e-12 { dist(a, p) } else { ((p[0] - a[0]) * ab[1] - (p[1] - a[1]) * ab[0]).abs() / len };
-            if d < tol {
-                out.remove(i);
-                changed = true;
-            } else {
-                i += 1;
+    while pts.len() > 1 && dist(pts[0], *pts.last().unwrap()) <= 1e-6 {
+        pts.pop();
+    }
+    let n = pts.len();
+    if n <= 3 {
+        return pts;
+    }
+    // two anchors that are certainly on the outline: the leftmost point and the one farthest
+    // from it; each half between them is simplified as an open line
+    let a = (0..n).min_by(|&i, &j| pts[i][0].total_cmp(&pts[j][0]).then(pts[i][1].total_cmp(&pts[j][1]))).unwrap();
+    let b = (0..n).max_by(|&i, &j| dist(pts[a], pts[i]).total_cmp(&dist(pts[a], pts[j]))).unwrap();
+    if a == b {
+        return pts;
+    }
+    let at = |i: usize| pts[i % n];
+    let mut keep = vec![false; n];
+    keep[a] = true;
+    keep[b] = true;
+    // index ranges run forward round the loop, the second one past its end
+    let (lo, hi) = (a.min(b), a.max(b));
+    let mut stack = vec![(lo, hi), (hi, lo + n)];
+    while let Some((i, j)) = stack.pop() {
+        if j <= i + 1 {
+            continue;
+        }
+        let (p, q) = (at(i), at(j));
+        let (mut far, mut far_d) = (i, -1.0);
+        for k in i + 1..j {
+            let d = dist_to_segment(at(k), p, q);
+            if d > far_d {
+                (far, far_d) = (k, d);
             }
         }
+        if far_d >= tol {
+            keep[far % n] = true;
+            stack.push((i, far));
+            stack.push((far, j));
+        }
+    }
+    let out: Contour = (0..n).filter(|&i| keep[i]).map(|i| pts[i]).collect();
+    if out.len() < 3 {
+        // thinner than the tolerance all round: nothing to gain from simplifying it
+        return pts;
     }
     out
+}
+
+fn dist_to_segment(p: P, a: P, b: P) -> f64 {
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let len2 = ab[0] * ab[0] + ab[1] * ab[1];
+    if len2 < 1e-24 {
+        return dist(a, p);
+    }
+    let t = (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / len2).clamp(0.0, 1.0);
+    dist(p, [a[0] + ab[0] * t, a[1] + ab[1] * t])
+}
+
+/// Whether simplifying changed a contour's area by more than its tolerance allows: more than
+/// 2% and more than 0.02 mm². A sound simplification never does; this guards the outline that
+/// walls are made from, so a hole can't shrink or vanish unnoticed.
+fn distorted(raw: &Contour, simplified: &Contour) -> bool {
+    let (a, b) = (poly::contour_area(raw), poly::contour_area(simplified));
+    let lost = (a - b).abs();
+    lost > 0.02 && lost > 0.02 * a.abs()
 }
 
 #[cfg(test)]
@@ -269,5 +350,72 @@ mod tests {
         assert!((a - expect).abs() / expect < 0.01, "{a} vs {expect}");
         assert_eq!(regions[0].len(), 1);
         assert_eq!(regions[0][0].len(), 2);
+    }
+
+    fn tube(bore_segments: u32) -> Mesh {
+        let mut outer = shapes::cylinder(20.0, 20.0, 40.0, Some(96), Default::default(), Default::default()).unwrap();
+        let mut inner = shapes::cylinder(4.0, 4.0, 40.0, Some(bore_segments), Default::default(), Default::default()).unwrap();
+        inner.flip();
+        outer.append(&inner);
+        outer
+    }
+
+    /// A bore meshed with very short segments (down to 0.0065 mm) used to be simplified into
+    /// an octagon, a square, a slot and then nothing as the segments got shorter.
+    #[test]
+    fn finely_meshed_bore_stays_round() {
+        let true_area = std::f64::consts::PI * 16.0;
+        for n in [96, 480, 960, 1920, 3840] {
+            let (regions, issues) = slice_mesh_checked(&tube(n), &[20.0]);
+            assert_eq!(issues, SliceIssues::default(), "{n} segments");
+            assert_eq!(regions[0].len(), 1, "{n} segments");
+            assert_eq!(regions[0][0].len(), 2, "{n} segments: the bore is gone");
+            let hole = &regions[0][0][1];
+            let area = poly::contour_area(hole).abs();
+            assert!((area - true_area).abs() < 0.07, "{n} segments: hole area {area} vs {true_area}");
+            for p in hole {
+                let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+                assert!((r - 4.0).abs() < 1e-3, "{n} segments: bore point at radius {r}");
+            }
+            // simplified, not kept point for point
+            assert!(hole.len() <= 200, "{n} segments: {} points", hole.len());
+        }
+    }
+
+    #[test]
+    fn simplify_stays_within_tolerance_of_the_original() {
+        // a wavy ring of 20,000 points 0.003 mm apart
+        let n = 20_000;
+        let c: Contour = (0..n)
+            .map(|i| {
+                let a = i as f64 / n as f64 * std::f64::consts::TAU;
+                let r = 10.0 + 0.5 * (a * 7.0).sin();
+                [r * a.cos(), r * a.sin()]
+            })
+            .collect();
+        let s = simplify_closed(&c, 0.005);
+        assert!(s.len() < n / 20, "{} points left", s.len());
+        for p in &c {
+            let d = (0..s.len()).map(|i| dist_to_segment(*p, s[i], s[(i + 1) % s.len()])).fold(f64::INFINITY, f64::min);
+            assert!(d < 0.005 + 1e-9, "point {p:?} is {d} mm from the simplified contour");
+        }
+        assert!((poly::contour_area(&c) - poly::contour_area(&s)).abs() < 0.005 * 70.0);
+        // straight runs still collapse to their corners
+        let mut sq: Contour = Vec::new();
+        for (a, b) in [([0.0, 0.0], [10.0, 0.0]), ([10.0, 0.0], [10.0, 10.0]), ([10.0, 10.0], [0.0, 10.0]), ([0.0, 10.0], [0.0, 0.0])] {
+            sq.extend((0..1000).map(|i| [a[0] + (b[0] - a[0]) * i as f64 / 1000.0, a[1] + (b[1] - a[1]) * i as f64 / 1000.0]));
+        }
+        assert_eq!(simplify_closed(&sq, 0.005).len(), 4);
+    }
+
+    #[test]
+    fn a_contour_that_lost_area_is_flagged() {
+        let ring: Contour = (0..64).map(|i| (i as f64 / 64.0 * std::f64::consts::TAU).sin_cos()).map(|(s, c)| [4.0 * c, 4.0 * s]).collect();
+        let square: Contour = ring.iter().step_by(16).copied().collect();
+        assert!(distorted(&ring, &square));
+        assert!(!distorted(&ring, &simplify_closed(&ring, SIMPLIFY_TOL)));
+        // a speck is not worth a warning
+        let dot: Contour = ring.iter().map(|p| [p[0] * 0.01, p[1] * 0.01]).collect();
+        assert!(!distorted(&dot, &dot.iter().step_by(16).copied().collect()));
     }
 }
