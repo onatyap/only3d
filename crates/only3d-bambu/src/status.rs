@@ -322,7 +322,12 @@ pub struct LightStatus {
 }
 
 /// One filament slot.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+///
+/// The printer keeps a slot's filament fields after its spool is pulled, so an empty slot can
+/// still carry the last spool's type, colour and remaining %. They stay here (the `ams_slot`
+/// event compares them to tell a new filament from the old fields), but an empty slot is
+/// serialized without them: whoever reads the status sees an empty slot as empty.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct AmsTray {
     pub ams_id: u32,
     pub slot_id: u32,
@@ -343,6 +348,44 @@ pub struct AmsTray {
     /// The AMS is reading this slot (RFID, filament) right now (`tray_reading_bits`).
     #[serde(default)]
     pub reading: bool,
+}
+
+impl Serialize for AmsTray {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Shown<'a> {
+            ams_id: u32,
+            slot_id: u32,
+            global_id: u32,
+            loaded: bool,
+            filament_type: Option<&'a str>,
+            sub_brand: Option<&'a str>,
+            color: Option<&'a str>,
+            tray_info_idx: Option<&'a str>,
+            remain_percent: Option<u8>,
+            nozzle_temp_min: Option<u32>,
+            nozzle_temp_max: Option<u32>,
+            reading: bool,
+        }
+        fn held(v: &Option<String>, loaded: bool) -> Option<&str> {
+            v.as_deref().filter(|_| loaded)
+        }
+        Shown {
+            ams_id: self.ams_id,
+            slot_id: self.slot_id,
+            global_id: self.global_id,
+            loaded: self.loaded,
+            filament_type: held(&self.filament_type, self.loaded),
+            sub_brand: held(&self.sub_brand, self.loaded),
+            color: held(&self.color, self.loaded),
+            tray_info_idx: held(&self.tray_info_idx, self.loaded),
+            remain_percent: self.remain_percent.filter(|_| self.loaded),
+            nozzle_temp_min: self.nozzle_temp_min.filter(|_| self.loaded),
+            nozzle_temp_max: self.nozzle_temp_max.filter(|_| self.loaded),
+            reading: self.reading,
+        }
+        .serialize(ser)
+    }
 }
 
 /// One AMS unit.
@@ -1217,6 +1260,15 @@ mod tests {
         // A1 still carries its old filament after a partial report, but the AMS says it's empty
         assert_eq!(t[0].filament_type.as_deref(), Some("PLA"));
         assert!(!t[0].loaded);
+        // ...so the status it serializes to shows no filament there, and still shows A4's
+        let shown = serde_json::to_value(&st).unwrap();
+        let shown = &shown["ams"][0]["trays"];
+        for field in ["filament_type", "sub_brand", "color", "tray_info_idx", "remain_percent", "nozzle_temp_min", "nozzle_temp_max"] {
+            assert!(shown[0][field].is_null(), "{field} of an empty slot: {}", shown[0][field]);
+        }
+        assert_eq!((shown[0]["loaded"].as_bool(), shown[3]["loaded"].as_bool()), (Some(false), Some(true)));
+        assert_eq!(shown[3]["filament_type"].as_str(), t[3].filament_type.as_deref());
+        assert!(t[3].filament_type.is_some());
         assert!(t[2].reading && !t[0].reading && !t[3].reading);
         assert!(t[3].loaded);
         let s = st.ams_state.as_ref().unwrap();
