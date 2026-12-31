@@ -448,6 +448,21 @@ fn arachne_walls(shape: &Shape, layer: usize, h: f64, s: &SliceSettings, object:
     Island { object, walls: levels, infill_area }
 }
 
+/// The box around a contour: min x, min y, max x, max y.
+fn contour_box(c: &Contour) -> [f64; 4] {
+    c.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])])
+}
+
+/// The box around a region (its outer contours).
+fn region_box(r: &Region) -> [f64; 4] {
+    r.iter().filter_map(|sh| sh.first()).map(contour_box).fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+}
+
+/// Whether two boxes overlap or touch. Shapes whose boxes don't can't intersect.
+fn boxes_touch(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+}
+
 fn point_in_region(r: &[Shape], p: P) -> bool {
     let mut inside = false;
     for s in r {
@@ -995,34 +1010,38 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                     let empty: Region = Vec::new();
                     let above = if l + 1 < n { &cov[l + 1] } else { &empty };
                     let below = if l > 0 { &cov[l - 1] } else { &empty };
-                    let mut cover_above: Option<Region> = None;
-                    for j in 1..=s.top_layers as usize {
-                        let r = if l + j < n { &cov[l + j] } else { &empty };
-                        cover_above = Some(match cover_above {
-                            None => r.clone(),
-                            Some(c) => poly::intersection(&c, r),
-                        });
-                    }
-                    let mut cover_below: Option<Region> = None;
-                    for j in 1..=s.bottom_layers as usize {
-                        let r = if l >= j { &cov[l - j] } else { &empty };
-                        cover_below = Some(match cover_below {
-                            None => r.clone(),
-                            Some(c) => poly::intersection(&c, r),
-                        });
-                    }
+                    // The infill lies inside this layer's outline, so a layer with the very same
+                    // outline (a straight stretch of wall, cut to the same points) takes nothing
+                    // from it: no overlay is run against it, nor twice against the same one.
+                    let here = &cov[l];
+                    let uncovered = |layers: &mut dyn Iterator<Item = Option<usize>>| -> Region {
+                        let mut cover: Option<Region> = None;
+                        let mut last: Option<&Region> = None;
+                        for j in layers {
+                            let r = j.map_or(&empty, |j| &cov[j]);
+                            if r == here || last == Some(r) {
+                                continue;
+                            }
+                            cover = Some(match cover {
+                                None => r.clone(),
+                                Some(c) => poly::intersection(&c, r),
+                            });
+                            last = Some(r);
+                        }
+                        cover.map(|c| poly::difference(infill, &c)).unwrap_or_default()
+                    };
+                    let shell_top = uncovered(&mut (1..=s.top_layers as usize).map(|j| (l + j < n).then_some(l + j)));
+                    let shell_bot = uncovered(&mut (1..=s.bottom_layers as usize).map(|j| l.checked_sub(j)));
                     let min_area = 4.0 * s.solid_infill_width * s.solid_infill_width;
                     // no top (bottom) layers: nothing closes the infill, it is the surface
-                    let top = if s.top_layers == 0 { Vec::new() } else { poly::drop_small(poly::difference(infill, above), min_area) };
-                    let bottom = if s.bottom_layers == 0 {
+                    let top = if s.top_layers == 0 || above == here { Vec::new() } else { poly::drop_small(poly::difference(infill, above), min_area) };
+                    let bottom = if s.bottom_layers == 0 || (!first && below == here) {
                         Vec::new()
                     } else if first {
                         infill.clone()
                     } else {
                         poly::drop_small(poly::difference(infill, below), min_area)
                     };
-                    let shell_top = cover_above.map(|c| poly::difference(infill, &c)).unwrap_or_default();
-                    let shell_bot = cover_below.map(|c| poly::difference(infill, &c)).unwrap_or_default();
                     let shell = poly::union(&shell_top, &shell_bot);
                     let surfaces = poly::union(&top, &bottom);
                     if s.ensure_vertical_shell_thickness && !inside.is_empty() {
@@ -1033,10 +1052,25 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                         let mut open = infill.clone();
                         // one layer fewer each way than the shells, as Bambu Studio counts them
                         let (lo, hi) = (l.saturating_sub((s.bottom_layers as usize).saturating_sub(1)), (l + (s.top_layers as usize).saturating_sub(1)).min(n - 1));
+                        // Only what lies over this island counts. Against the whole plate every
+                        // island paid for every other object's outline, on each of these layers.
+                        // A layer with the same infill there as this one, or as the layer just
+                        // taken, changes nothing and is passed over.
+                        let bb = region_box(infill);
+                        let near = |j: usize| inside[j].iter().filter(move |sh| boxes_touch(bb, contour_box(&sh[0])));
+                        let mut last: Option<usize> = None;
                         for j in (lo..=hi).filter(|&j| j != l) {
-                            open = poly::intersection(&open, &inside[j]);
+                            if open.is_empty() {
+                                break;
+                            }
+                            if near(j).eq(near(l)) || last.is_some_and(|k| near(j).eq(near(k))) {
+                                continue;
+                            }
+                            open = poly::intersection(&open, &near(j).cloned().collect());
+                            last = Some(j);
                         }
-                        let band = poly::difference(infill, &open);
+                        // (no layer taken: the infill is as it was, and there is no band)
+                        let band = if last.is_some() { poly::difference(infill, &open) } else { Vec::new() };
                         // What is inside this layer (not its own top or bottom surface) and
                         // solid, the shells and the band together, tidied as Bambu Studio does
                         // (`discover_vertical_shells`): without slivers thinner than two thirds
@@ -1051,7 +1085,7 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                         // over the layer below). Such a patch is the far end of a shell that the
                         // walls already close; solid there only adds starts and stops. A patch
                         // that is all there is of an island's inside stays.
-                        let volume = poly::intersection(above, below);
+                        let volume = if tidy.is_empty() { Vec::new() } else { poly::intersection(above, below) };
                         let islands = internal.iter().flatten().count();
                         let kept: Region = tidy
                             .into_iter()
@@ -1191,7 +1225,12 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                     // span). Bands narrower than 3 mm, as behind a slope, stay solid infill.
                     let mut over_sparse: Region = Vec::new();
                     if !first && !internal_solid.is_empty() {
-                        let under: Region = fills[l - 1].iter().fold(Vec::new(), |acc, f| poly::union(&acc, &f.sparse));
+                        // the sparse infill below this island; other islands' is out of reach
+                        let bb = region_box(internal_solid);
+                        let under: Region = fills[l - 1].iter().fold(Vec::new(), |acc, f| {
+                            let near: Region = f.sparse.iter().filter(|sh| boxes_touch(bb, contour_box(&sh[0]))).cloned().collect();
+                            poly::union(&acc, &near)
+                        });
                         let hang = poly::intersection(internal_solid, &under);
                         over_sparse = poly::drop_small(poly::intersection(&poly::offset(&poly::offset(&hang, -1.5), 1.5 + w_s), internal_solid), 9.0);
                     }
@@ -1412,6 +1451,37 @@ mod tests {
 
     fn solid_mm(layer: &LayerPlan) -> f64 {
         layer.paths.iter().filter(|p| p.feature == Feature::SolidInfill).map(|p| p.pts.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>()).sum()
+    }
+
+    #[test]
+    fn far_objects_plan_as_they_do_alone() {
+        // two cones 150 mm apart: each one's shells behind its slope and its bridges come out as
+        // when it is alone on the plate, though each only looks at what lies over it
+        let cone = |x: f32| {
+            let mut c = shapes::cylinder(30.0, 30.0 - 30.0 / 60f32.to_radians().tan(), 30.0, Some(96), Default::default(), Default::default()).unwrap();
+            c.translate(Vec3::new(x, 100.0, 0.0));
+            c
+        };
+        let stack = LayerStack::new(30.0, 0.2, 0.2);
+        let (a, _) = slice_mesh(&cone(60.0), &stack.cut_planes());
+        let (b, _) = slice_mesh(&cone(210.0), &stack.cut_planes());
+        let s = SliceSettings::default();
+        let obj = |r| PlannerObject { regions: r, settings: &s, cover: None, support: false, interface_object: None, ranges: &[] };
+        let (alone_a, alone_b, both) = (plan(&[obj(&a)], &stack, &s), plan(&[obj(&b)], &stack, &s), plan(&[obj(&a), obj(&b)], &stack, &s));
+        let mm = |layer: &LayerPlan, object: Option<usize>, f: Feature| -> f64 { layer.paths.iter().filter(|p| p.feature == f && object.is_none_or(|o| p.object == o)).map(Path::length).sum() };
+        for l in 0..stack.len() {
+            // (not to the millimetre: the overlay's grid follows the size of what it is given, and
+            // a band right at the two-thirds-of-a-line limit, or a patch right at the size that is
+            // kept, falls either way)
+            for f in [Feature::SolidInfill, Feature::SparseInfill, Feature::Bridge, Feature::TopSurface] {
+                for (o, alone) in [(0, &alone_a), (1, &alone_b)] {
+                    let (got, want) = (mm(&both[l], Some(o), f), mm(&alone[l], None, f));
+                    assert!((got - want).abs() <= 0.1 * want + 2.0, "layer {l} object {o} {f:?}: {got} mm together, {want} mm alone");
+                }
+            }
+        }
+        // both slopes keep their band (about 130 mm of it each)
+        assert!(solid_mm(&both[75]) > 240.0, "{}", solid_mm(&both[75]));
     }
 
     #[test]

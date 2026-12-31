@@ -709,13 +709,20 @@ mod tests {
     #[test]
     fn giving_up_before_the_request_is_shown_never_asks_the_user() {
         let (hosted, studio, asked, dir) = unanswered("early");
-        // hold the session so the call can't get past its preflight yet
-        let held = studio.lock().unwrap();
+        // connected and answered once, so the connection is being read
         let mut w = UnixStream::connect(&hosted.socket).unwrap();
         let mut r = BufReader::new(w.try_clone().unwrap());
+        writeln!(w, "{}", json!({"id": 1, "tool": "__session"})).unwrap();
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        // hold the session so the call can't get past its preflight yet
+        let held = studio.lock().unwrap();
         writeln!(w, "{}", json!({"id": 5, "tool": "printer_control", "args": stop()})).unwrap();
         writeln!(w, "{}", json!({"withdraw": 5, "reason": "changed its mind"})).unwrap();
-        std::thread::sleep(Duration::from_millis(200));
+        // (not a fixed pause: on a busy machine the withdrawal was sometimes read only after
+        // the request had been shown)
+        let board = held.approvals.clone();
+        wait_until("the withdrawal has arrived", || board.keeps_a_withdrawal());
         drop(held);
         let mut line = String::new();
         r.read_line(&mut line).unwrap();
