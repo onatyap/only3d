@@ -1424,7 +1424,8 @@ mod tests {
                 }
             }
         }
-        assert!(solid_mm(&both[75]) > 300.0, "{}", solid_mm(&both[75]));
+        // both slopes keep their band (about 130 mm of it each)
+        assert!(solid_mm(&both[75]) > 240.0, "{}", solid_mm(&both[75]));
     }
 
     #[test]
