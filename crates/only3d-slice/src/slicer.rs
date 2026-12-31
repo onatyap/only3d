@@ -52,7 +52,7 @@ impl LayerStack {
 }
 
 /// Slice a mesh at the given planes. Returns one region per plane plus the number of open
-/// (unclosable) chains encountered, which signals a broken mesh.
+/// chains that could not be closed across a small gap, which signals a broken mesh.
 pub fn slice_mesh(mesh: &Mesh, planes: &[f64]) -> (Vec<Region>, usize) {
     let pos: Vec<[f64; 3]> = mesh.positions.iter().map(|p| [p.x as f64, p.y as f64, p.z as f64]).collect();
     // bucket triangles by the planes they cross: zmin < z <= zmax
@@ -164,14 +164,18 @@ fn slice_layer(pos: &[[f64; 3]], idx: &[[u32; 3]], tris: &[u32], z: f64) -> (Vec
             open_chains.push(chain);
         }
     }
-    let n_open = open_chains.len();
-    loops.extend(close_open_chains(open_chains, 1.0));
-    (loops, n_open)
+    // a few open edges left in a mesh break a contour by a hair: those are joined, and only
+    // the chains whose ends stay apart count as open
+    let (closed, dropped) = close_open_chains(open_chains, 1.0);
+    loops.extend(closed);
+    (loops, dropped)
 }
 
 /// Join open polylines end-to-start when the gap is small; close a chain when its ends meet.
-fn close_open_chains(mut chains: Vec<Contour>, tol: f64) -> Vec<Contour> {
+/// Returns the closed loops and how many chains were given up on.
+fn close_open_chains(mut chains: Vec<Contour>, tol: f64) -> (Vec<Contour>, usize) {
     let mut out = Vec::new();
+    let mut dropped = 0;
     while let Some(mut c) = chains.pop() {
         loop {
             let end = *c.last().unwrap();
@@ -185,11 +189,17 @@ fn close_open_chains(mut chains: Vec<Contour>, tol: f64) -> Vec<Contour> {
                     let o = chains.swap_remove(i);
                     c.extend(o);
                 }
-                _ => break, // give up on this chain
+                _ => {
+                    // give up on this chain; a stray segment or two is not a missing wall
+                    if c.len() > 2 {
+                        dropped += 1;
+                    }
+                    break;
+                }
             }
         }
     }
-    out
+    (out, dropped)
 }
 
 /// Remove points closer than `tol` to the line through their neighbours (closed contour).

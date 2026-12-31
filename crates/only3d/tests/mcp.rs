@@ -384,12 +384,15 @@ fn spools_carry_their_calibration_into_slicing() {
     // F-33: exporting the same file again replaces its record, and exports aren't listed as prints
     let g2 = s.call("export", json!({"path": s.home.join("cube.gcode")}));
     assert_eq!(g2["isError"], false, "{g2}");
-    assert_ne!(g["structuredContent"]["print_id"], g2["structuredContent"]["print_id"], "{g2}");
+    // an export is not a print: it has an export id and takes no print number
+    assert_eq!(g["structuredContent"]["export_id"], "E-0001", "{g}");
+    assert_eq!(g2["structuredContent"]["export_id"], "E-0001", "the same file again keeps one record: {g2}");
+    assert!(g2["structuredContent"].get("print_id").is_none() && !text(&g2).contains("P-0"), "{g2}");
     let h = s.call("print_history", json!({}));
     let ht = text(&h);
-    assert!(!ht.contains("EXPORTED") && ht.contains("1 exported file(s) not printed yet"), "{h}");
-    let old = s.call("print_detail", json!({"id": g["structuredContent"]["print_id"]}));
-    assert_eq!(old["isError"], true, "the first export's record is gone: {old}");
+    assert!(!ht.contains("EXPORTED") && ht.contains("No prints recorded yet") && ht.contains("1 exported file(s) not printed yet"), "{h}");
+    let q = s.call("inventory_query", json!({"sql": "SELECT id FROM prints"}));
+    assert!(text(&q).contains("E-0001") && !text(&q).contains("P-0"), "{q}");
 }
 
 #[test]

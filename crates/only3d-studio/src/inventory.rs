@@ -193,6 +193,13 @@ impl Db {
                 self.conn.execute_batch(&format!("ALTER TABLE prints ADD COLUMN {col} {ty}")).map_err(dberr)?;
             }
         }
+        // exports made by earlier versions took print numbers: move them to export ids. Their
+        // numbers stay used.
+        let old: Vec<String> = self.rows("SELECT id FROM prints WHERE state='EXPORTED' AND id LIKE 'P-%' ORDER BY id", &[])?.iter().filter_map(|r| r["id"].as_str().map(String::from)).collect();
+        for id in old {
+            self.retire_print_number(&self.conn, &id)?;
+            self.rename_print(&id, &self.new_export_id()?)?;
+        }
         Ok(())
     }
 
@@ -423,6 +430,36 @@ impl Db {
         next_print_id(&self.conn)
     }
 
+    /// An id for an exported print file. Exports are numbered apart from prints (`E-0001`), so
+    /// writing a file never uses up a print number.
+    pub fn new_export_id(&self) -> Result<String, ToolError> {
+        let n: i64 = self.conn.query_row("SELECT COALESCE(MAX(CAST(SUBSTR(id, 3) AS INTEGER)), 0) FROM prints WHERE id LIKE 'E-%'", [], |r| r.get(0)).map_err(dberr)?;
+        Ok(format!("E-{:04}", n + 1))
+    }
+
+    /// Give a record another id, with its objects, slots and ledger entries.
+    fn rename_print(&self, old: &str, new: &str) -> Result<(), ToolError> {
+        let tx = self.conn.unchecked_transaction().map_err(dberr)?;
+        // the record and its rows change together; the check runs at commit
+        tx.execute_batch("PRAGMA defer_foreign_keys=ON").map_err(dberr)?;
+        tx.execute("UPDATE prints SET id=?2 WHERE id=?1", [old, new]).map_err(dberr)?;
+        for table in ["print_objects", "print_filaments", "spool_events"] {
+            tx.execute(&format!("UPDATE {table} SET print_id=?2 WHERE print_id=?1"), [old, new]).map_err(dberr)?;
+        }
+        tx.commit().map_err(dberr)
+    }
+
+    /// An exported file has started printing: its record becomes a print with the next print
+    /// number, which is returned.
+    pub fn export_to_print(&self, export_id: &str) -> Result<String, ToolError> {
+        if export_id.starts_with("P-") {
+            return Ok(export_id.to_string());
+        }
+        let pid = self.new_print_id()?;
+        self.rename_print(export_id, &pid)?;
+        Ok(pid)
+    }
+
     /// Delete a print record with its objects and slots. Refused while the print is running or
     /// once it has charged filament to a spool (the ledger must stay whole).
     pub fn delete_print(&self, id: &str) -> Result<String, ToolError> {
@@ -446,18 +483,24 @@ impl Db {
             ));
         }
         let tx = self.conn.unchecked_transaction().map_err(dberr)?;
-        let n: i64 = id.strip_prefix("P-").and_then(|n| n.parse().ok()).unwrap_or(0);
-        tx.execute(
-            "INSERT INTO meta (key, value) VALUES ('print_id_high', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = MAX(CAST(value AS INTEGER), CAST(?1 AS INTEGER))",
-            [n.to_string()],
-        )
-        .map_err(dberr)?;
+        self.retire_print_number(&tx, id)?;
         tx.execute("DELETE FROM print_objects WHERE print_id=?1", [id]).map_err(dberr)?;
         tx.execute("DELETE FROM print_filaments WHERE print_id=?1", [id]).map_err(dberr)?;
         tx.execute("DELETE FROM prints WHERE id=?1", [id]).map_err(dberr)?;
         tx.commit().map_err(dberr)?;
         Ok(state)
+    }
+
+    /// Remember a print number as used, so it is never handed out again.
+    fn retire_print_number(&self, conn: &Connection, id: &str) -> Result<(), ToolError> {
+        let n: i64 = id.strip_prefix("P-").and_then(|n| n.parse().ok()).unwrap_or(0);
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('print_id_high', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = MAX(CAST(value AS INTEGER), CAST(?1 AS INTEGER))",
+            [n.to_string()],
+        )
+        .map_err(dberr)?;
+        Ok(())
     }
 
     pub fn running_print(&self, printer: &str) -> Result<Option<(String, String)>, ToolError> {
@@ -619,6 +662,27 @@ mod tests {
         assert_eq!(db.rows("SELECT * FROM print_objects WHERE print_id='P-0002'", &[]).unwrap().len(), 0);
         assert_eq!(db.new_print_id().unwrap(), "P-0003");
         assert_eq!(db.delete_print("P-0002").unwrap_err().code, "not_found");
+
+        // an export has its own numbering and takes a print number only once it prints
+        let e = db.new_export_id().unwrap();
+        assert_eq!(e, "E-0001");
+        db.conn.execute("INSERT INTO prints (id, job_name, source, started_at, state) VALUES (?1,'tile','only3d','x','EXPORTED')", [&e]).unwrap();
+        db.conn.execute("INSERT INTO print_objects (print_id, object_id) VALUES (?1,'o1')", [&e]).unwrap();
+        db.conn.execute("INSERT INTO print_filaments (print_id, slot) VALUES (?1, 0)", [&e]).unwrap();
+        assert_eq!(db.new_print_id().unwrap(), "P-0003", "the export used no print number");
+        assert_eq!(db.new_export_id().unwrap(), "E-0002");
+        assert_eq!(db.export_to_print(&e).unwrap(), "P-0003");
+        assert_eq!(db.rows("SELECT * FROM print_objects WHERE print_id='P-0003'", &[]).unwrap().len(), 1);
+        assert_eq!(db.rows("SELECT * FROM print_filaments WHERE print_id='P-0003'", &[]).unwrap().len(), 1);
+        assert_eq!(db.rows("SELECT * FROM prints WHERE id LIKE 'E-%'", &[]).unwrap().len(), 0);
+
+        // an export recorded by an earlier version under a print number moves to an export id
+        db.conn.execute("INSERT INTO prints (id, job_name, source, started_at, state) VALUES ('P-0004','old','only3d','x','EXPORTED')", []).unwrap();
+        db.conn.execute("INSERT INTO print_objects (print_id, object_id) VALUES ('P-0004','o1')", []).unwrap();
+        db.migrate().unwrap();
+        assert_eq!(db.rows("SELECT * FROM print_objects WHERE print_id='E-0001'", &[]).unwrap().len(), 1);
+        assert_eq!(db.rows("SELECT * FROM prints WHERE id='P-0004'", &[]).unwrap().len(), 0);
+        assert_eq!(db.new_print_id().unwrap(), "P-0005", "its old number stays used");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
