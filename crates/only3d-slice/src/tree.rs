@@ -1259,7 +1259,7 @@ mod tests {
         let (rt, _) = slice_mesh(&t, &stack.cut_planes());
         let (rb, _) = slice_mesh(&block, &stack.cut_planes());
         let s = tree();
-        let objs = [PlannerObject { regions: &rt, settings: &s, cover: None, support: true, interface_object: None }, PlannerObject { regions: &rb, settings: &s, cover: None, support: true, interface_object: None }];
+        let objs = [PlannerObject { regions: &rt, settings: &s, cover: None, support: true, interface_object: None, ranges: &[] }, PlannerObject { regions: &rb, settings: &s, cover: None, support: true, interface_object: None, ranges: &[] }];
         let layers = plan(&objs, &stack, &s);
         let mut supported = 0;
         for (l, layer) in layers.iter().enumerate() {
@@ -1277,7 +1277,7 @@ mod tests {
     /// points in mid-air, worst distance, its layer).
     fn mid_air(name: &str, s: &SliceSettings) -> (usize, usize, f64, usize) {
         let t = run(name, s.clone());
-        let layers = plan(&[PlannerObject { regions: &t.regions, settings: &t.s, cover: None, support: true, interface_object: None }], &t.stack, &t.s);
+        let layers = plan(&[PlannerObject { regions: &t.regions, settings: &t.s, cover: None, support: true, interface_object: None, ranges: &[] }], &t.stack, &t.s);
         let w = s.outer_wall_width;
         let tol = w + s.tree_branch_angle.to_radians().tan() * s.layer_height + 0.05;
         let (mut n, mut bad, mut worst, mut at) = (0, 0, 0.0f64, 0);
@@ -1373,7 +1373,7 @@ mod tests {
         // the T's left wing hangs past the area the nozzle reaches
         let t = run("t", tree());
         let s = SliceSettings { support_area: Some([88.0, 0.0, 300.0, 300.0]), ..tree() };
-        let layers = plan(&[PlannerObject { regions: &t.regions, settings: &s, cover: None, support: true, interface_object: None }], &t.stack, &s);
+        let layers = plan(&[PlannerObject { regions: &t.regions, settings: &s, cover: None, support: true, interface_object: None, ranges: &[] }], &t.stack, &s);
         let sup: Vec<&Path> = layers.iter().flat_map(|l| &l.paths).filter(|p| matches!(p.feature, Feature::Support | Feature::SupportInterface)).collect();
         assert!(sup.len() > 100);
         let xmin = sup.iter().flat_map(|p| &p.pts).map(|q| q[0]).fold(f64::INFINITY, f64::min);
@@ -1383,7 +1383,7 @@ mod tests {
     #[test]
     fn planner_prints_branches_as_loops() {
         let t = run("t", tree());
-        let layers = plan(&[PlannerObject { regions: &t.regions, settings: &t.s, cover: None, support: true, interface_object: None }], &t.stack, &t.s);
+        let layers = plan(&[PlannerObject { regions: &t.regions, settings: &t.s, cover: None, support: true, interface_object: None, ranges: &[] }], &t.stack, &t.s);
         let sup = |l: usize| layers[l].paths.iter().filter(|p| p.feature == Feature::Support).collect::<Vec<_>>();
         assert!(sup(25).iter().all(|p| p.closed), "branches are loops");
         assert!(sup(0).iter().any(|p| !p.closed), "the first layer is filled");

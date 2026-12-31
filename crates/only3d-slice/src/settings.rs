@@ -17,6 +17,14 @@ pub enum InfillPattern {
     /// Waves that change with height (a gyroid surface): about as strong every way, and the
     /// usual choice where the infill shows through.
     Gyroid,
+    /// One unbroken space-filling curve of right-angle turns, the same on every layer
+    /// (Bambu Studio's `hilbertcurve`). A surface texture more than a structure.
+    #[serde(alias = "hilbertcurve", alias = "hilbert")]
+    HilbertCurve,
+    /// Thin trees that grow from the walls only where something above needs holding up
+    /// (Bambu Studio's `lightning`): the least filament under a top surface. With no top
+    /// layers the branches cover the open top, a scattered, grass-like texture.
+    Lightning,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
@@ -446,6 +454,12 @@ pub const PER_OBJECT: &[&str] = &[
     "first_layer_infill_speed",
 ];
 
+/// Whether a height range of an object (`update_object` height_ranges) can set `key`: what the
+/// slicer decides layer by layer. Brims, supports and the first layer belong to the whole object.
+pub fn per_height(key: &str) -> bool {
+    PER_OBJECT.contains(&key) && !key.starts_with("brim") && !key.starts_with("support") && !key.contains("first_layer")
+}
+
 /// Bambu Studio / OrcaSlicer names agents reach for, and what to set here instead.
 pub fn bambu_alias(key: &str) -> Option<&'static str> {
     Some(match key {
@@ -608,10 +622,10 @@ pub fn catalog() -> Vec<SettingInfo> {
         s("min_bead_width", "Minimum wall width (Arachne)", "walls", "number", "mm", 0.1, 1.0, 0.01, "The narrowest line Arachne prints; thinner parts are printed this wide.", true),
         s("min_feature_size", "Minimum feature size (Arachne)", "walls", "number", "mm", 0.0, 1.0, 0.01, "Parts thinner than this are left out.", true),
         opts(s("wall_order", "Wall order", "walls", "enum", "", 0.0, 0.0, 0.0, "inner_outer gives cleaner overhangs; outer_inner gives better dimensional accuracy.", true), vec!["inner_outer", "outer_inner"]),
-        s("top_layers", "Top solid layers", "walls", "integer", "", 0.0, 20.0, 1.0, "Solid layers closing the top. Raise for smoother tops over sparse infill.", false),
-        s("bottom_layers", "Bottom solid layers", "walls", "integer", "", 0.0, 20.0, 1.0, "Solid layers at the bottom.", false),
+        s("top_layers", "Top solid layers", "walls", "integer", "", 0.0, 20.0, 1.0, "Solid layers closing the top. Raise for smoother tops over sparse infill; 0 leaves the infill open to view.", false),
+        s("bottom_layers", "Bottom solid layers", "walls", "integer", "", 0.0, 20.0, 1.0, "Solid layers at the bottom; 0 prints infill straight onto the plate.", false),
         pct(s("infill_density", "Sparse infill density", "infill", "number", "%", 0.0, 1.0, 0.01, "How much of the inside is filled (15% is standard; 25–40% for functional parts).", false)),
-        opts(s("infill_pattern", "Infill pattern", "infill", "enum", "", 0.0, 0.0, 0.0, "grid: strong in two directions; rectilinear: fast; concentric: follows the walls; gyroid: waves that change with height, about as strong every way (looks best through translucent parts).", false), vec!["grid", "rectilinear", "concentric", "gyroid"]),
+        opts(s("infill_pattern", "Infill pattern", "infill", "enum", "", 0.0, 0.0, 0.0, "grid: strong in two directions; rectilinear: fast; concentric: follows the walls; gyroid: waves that change with height, about as strong every way (looks best through translucent parts); hilbert_curve: one maze-like curve, a texture for open tops; lightning: sparse trees only under what needs holding up. With top_layers 0 the infill is the visible surface.", false), vec!["grid", "rectilinear", "concentric", "gyroid", "hilbert_curve", "lightning"]),
         s("infill_angle", "Infill angle", "infill", "number", "°", 0.0, 180.0, 5.0, "Direction of infill lines.", true),
         pct(s("infill_wall_overlap", "Infill/wall overlap", "infill", "number", "%", 0.0, 0.5, 0.01, "How far infill reaches into the walls (bonding).", true)),
         s("infill_width", "Infill line width", "infill", "number", "mm", 0.3, 0.8, 0.01, "", true),

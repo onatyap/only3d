@@ -504,6 +504,21 @@ impl App {
                     self.settings_object = true;
                     self.cfg.layout.show(PanelId::Settings);
                 }
+                // heights printing with their own settings (set with update_object height_ranges)
+                for (k, r) in o.height_ranges.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{}–{} mm", r.from, r.to)).monospace().size(11.5));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::icon_button(ui, Icon::Reset, "Remove this height range").clicked() {
+                                let mut rs = o.height_ranges.clone();
+                                rs.remove(k);
+                                self.worker.call("update_object", json!({ "id": id, "height_ranges": rs }), Kind::Plain);
+                            }
+                            let what = r.settings.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ");
+                            ui.add(egui::Label::new(RichText::new(what).monospace().size(11.5).color(p.accent)).truncate());
+                        });
+                    });
+                }
             }
 
             ui.add_space(2.0);

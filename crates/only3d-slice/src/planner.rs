@@ -4,7 +4,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::poly::{self, dist, Contour, Region, Shape, P};
-use crate::{arachne, gyroid};
+use crate::{arachne, gyroid, hilbert, lightning};
 use crate::settings::{FuzzySkin, InfillPattern, SeamPosition, SliceSettings, SupportType, WallGenerator, WallOrder};
 use crate::slicer::LayerStack;
 
@@ -142,6 +142,29 @@ pub struct PlannerObject<'a> {
     pub support: bool,
     /// The object index the supports' roofs print as, when they print in another filament.
     pub interface_object: Option<usize>,
+    /// Height ranges with settings of their own: (from z, up to z, settings). A layer whose
+    /// middle lies in a range prints with that range's settings.
+    pub ranges: &'a [(f64, f64, SliceSettings)],
+}
+
+impl<'a> PlannerObject<'a> {
+    /// The settings layer `l` prints with: its height range's, else the object's.
+    pub fn at(&self, stack: &LayerStack, l: usize) -> &'a SliceSettings {
+        if self.ranges.is_empty() {
+            return self.settings;
+        }
+        let mid = stack.tops[l] - stack.heights[l] / 2.0;
+        self.ranges.iter().find(|r| mid >= r.0 && mid < r.1).map_or(self.settings, |r| &r.2)
+    }
+}
+
+/// What fills an island's inside on one layer.
+#[derive(Default)]
+struct Fill {
+    top: Region,
+    bottom: Region,
+    internal_solid: Region,
+    sparse: Region,
 }
 
 /// Z gap layers above the supports: none when their roof prints in another filament.
@@ -656,7 +679,7 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
             let mut out = Vec::new();
             for (oi, o) in objects.iter().enumerate() {
                 for shape in &o.regions[l] {
-                    out.push(walls_for_shape(shape, l, h, o.settings, oi));
+                    out.push(walls_for_shape(shape, l, h, o.at(stack, l), oi));
                 }
             }
             out
@@ -702,26 +725,22 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
         }
     }
 
-    // Pass 2: classify infill (solid shells, surfaces, bridges, sparse) and order everything.
-    let mut layers: Vec<LayerPlan> = (0..n)
+    // Pass 2: classify infill (solid shells, surfaces, bridges, sparse).
+    let fills: Vec<Vec<Fill>> = (0..n)
         .into_par_iter()
         .map(|l| {
-            let h = stack.heights[l];
             let first = l == 0;
-            // per island: its wall levels, then everything else it prints
-            let mut by_island: Vec<(Vec<Vec<Path>>, Vec<Path>)> = Vec::new();
-            let mut present = Vec::new();
-            for isl in &islands[l] {
-                let o = &objects[isl.object];
-                let s = o.settings;
-                if !present.contains(&isl.object) {
-                    present.push(isl.object);
-                }
-                let mut paths: Vec<Path> = Vec::new();
-                let infill = &isl.infill_area;
-                // what covers this body above and below: the whole object, all its bodies
-                let cov = o.cover.unwrap_or(o.regions);
-                if !infill.is_empty() {
+            islands[l]
+                .iter()
+                .map(|isl| {
+                    let o = &objects[isl.object];
+                    let s = o.at(stack, l);
+                    let infill = &isl.infill_area;
+                    if infill.is_empty() {
+                        return Fill::default();
+                    }
+                    // what covers this body above and below: the whole object, all its bodies
+                    let cov = o.cover.unwrap_or(o.regions);
                     let empty: Region = Vec::new();
                     let above = if l + 1 < n { &cov[l + 1] } else { &empty };
                     let below = if l > 0 { &cov[l - 1] } else { &empty };
@@ -742,14 +761,71 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                         });
                     }
                     let min_area = 4.0 * s.solid_infill_width * s.solid_infill_width;
-                    let top = poly::drop_small(poly::difference(infill, above), min_area);
-                    let bottom = if first { infill.clone() } else { poly::drop_small(poly::difference(infill, below), min_area) };
+                    // no top (bottom) layers: nothing closes the infill, it is the surface
+                    let top = if s.top_layers == 0 { Vec::new() } else { poly::drop_small(poly::difference(infill, above), min_area) };
+                    let bottom = if s.bottom_layers == 0 {
+                        Vec::new()
+                    } else if first {
+                        infill.clone()
+                    } else {
+                        poly::drop_small(poly::difference(infill, below), min_area)
+                    };
                     let shell_top = cover_above.map(|c| poly::difference(infill, &c)).unwrap_or_default();
                     let shell_bot = cover_below.map(|c| poly::difference(infill, &c)).unwrap_or_default();
                     let shell = poly::union(&shell_top, &shell_bot);
                     let internal_solid = poly::drop_small(poly::difference(&poly::difference(&shell, &top), &bottom), min_area);
                     let sparse = poly::drop_small(poly::difference(infill, &poly::union(&shell, &poly::union(&top, &bottom))), min_area);
+                    Fill { top, bottom, internal_solid, sparse }
+                })
+                .collect()
+        })
+        .collect();
 
+    // Lightning infill grows down from what it holds up, so each object's is planned top-down
+    // over all its layers before the layers are filled.
+    let lightning: Vec<Vec<Vec<Vec<P>>>> = objects
+        .par_iter()
+        .enumerate()
+        .map(|(oi, o)| {
+            let is = |l: usize| {
+                let s = o.at(stack, l);
+                s.infill_pattern == InfillPattern::Lightning && s.infill_density > 0.0
+            };
+            if !(0..n).any(is) {
+                return Vec::new();
+            }
+            let sparse: Vec<Region> = (0..n)
+                .map(|l| if o.at(stack, l).infill_density > 0.0 { islands[l].iter().zip(&fills[l]).filter(|(isl, _)| isl.object == oi).flat_map(|(_, f)| f.sparse.iter().cloned()).collect() } else { Vec::new() })
+                .collect();
+            let areas: Vec<Region> = (0..n).map(|l| if is(l) { sparse[l].clone() } else { Vec::new() }).collect();
+            let radius: Vec<f64> = (0..n)
+                .map(|l| {
+                    let s = o.at(stack, l);
+                    (if l == 0 { s.first_layer_width } else { s.infill_width }) / s.infill_density.clamp(0.01, 1.0)
+                })
+                .collect();
+            lightning::generate(&areas, &sparse, &radius, &stack.heights)
+        })
+        .collect();
+
+    // Then fill the areas and order everything.
+    let mut layers: Vec<LayerPlan> = (0..n)
+        .into_par_iter()
+        .map(|l| {
+            let h = stack.heights[l];
+            let first = l == 0;
+            // per island: its wall levels, then everything else it prints
+            let mut by_island: Vec<(Vec<Vec<Path>>, Vec<Path>)> = Vec::new();
+            let mut present = Vec::new();
+            for (isl, fill) in islands[l].iter().zip(&fills[l]) {
+                let o = &objects[isl.object];
+                let s = o.at(stack, l);
+                if !present.contains(&isl.object) {
+                    present.push(isl.object);
+                }
+                let mut paths: Vec<Path> = Vec::new();
+                if !isl.infill_area.is_empty() {
+                    let Fill { top, bottom, internal_solid, sparse } = fill;
                     let w_s = if first { s.first_layer_width } else { s.solid_infill_width };
                     let w_t = s.top_surface_width;
                     let w_sp = if first { s.first_layer_width } else { s.infill_width };
@@ -762,21 +838,32 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                         match s.infill_pattern {
                             InfillPattern::Grid => {
                                 let spacing = 2.0 * sp / s.infill_density;
-                                paths.extend(fill_paths(&sparse, Feature::SparseInfill, s.infill_angle, spacing, w_sp, v, 1.0, isl.object, 0.0));
-                                paths.extend(fill_paths(&sparse, Feature::SparseInfill, s.infill_angle + 90.0, spacing, w_sp, v, 1.0, isl.object, 0.0));
+                                paths.extend(fill_paths(sparse, Feature::SparseInfill, s.infill_angle, spacing, w_sp, v, 1.0, isl.object, 0.0));
+                                paths.extend(fill_paths(sparse, Feature::SparseInfill, s.infill_angle + 90.0, spacing, w_sp, v, 1.0, isl.object, 0.0));
                             }
                             InfillPattern::Rectilinear => {
                                 let spacing = sp / s.infill_density;
-                                paths.extend(fill_paths(&sparse, Feature::SparseInfill, solid_angle, spacing, w_sp, v, 1.0, isl.object, 0.0));
+                                paths.extend(fill_paths(sparse, Feature::SparseInfill, solid_angle, spacing, w_sp, v, 1.0, isl.object, 0.0));
                             }
                             InfillPattern::Gyroid => {
-                                for pts in gyroid::lines(&sparse, stack.tops[l], sp, s.infill_density) {
+                                for pts in gyroid::lines(sparse, stack.tops[l], sp, s.infill_density) {
+                                    paths.push(Path { feature: Feature::SparseInfill, pts, closed: false, width: w_sp, flow: 1.0, speed: v, object: isl.object, widths: Vec::new() });
+                                }
+                            }
+                            InfillPattern::HilbertCurve => {
+                                for pts in hilbert::lines(sparse, sp, s.infill_density) {
+                                    paths.push(Path { feature: Feature::SparseInfill, pts, closed: false, width: w_sp, flow: 1.0, speed: v, object: isl.object, widths: Vec::new() });
+                                }
+                            }
+                            InfillPattern::Lightning => {
+                                let own = lightning.get(isl.object).and_then(|o| o.get(l)).map(Vec::as_slice).unwrap_or_default();
+                                for pts in poly::clip_lines_inside(own, sparse).into_iter().filter(|p| p.len() >= 2) {
                                     paths.push(Path { feature: Feature::SparseInfill, pts, closed: false, width: w_sp, flow: 1.0, speed: v, object: isl.object, widths: Vec::new() });
                                 }
                             }
                             InfillPattern::Concentric => {
                                 let spacing = sp / s.infill_density;
-                                let mut ring = poly::offset(&sparse, -w_sp / 2.0);
+                                let mut ring = poly::offset(sparse, -w_sp / 2.0);
                                 let mut guard = 0;
                                 while !ring.is_empty() && guard < 500 {
                                     for sh in &ring {
@@ -792,23 +879,23 @@ pub fn plan(objects: &[PlannerObject], stack: &LayerStack, global: &SliceSetting
                     }
                     if !internal_solid.is_empty() {
                         let v = cap_speed(s, if first { v_first } else { s.solid_infill_speed }, w_s, h);
-                        paths.extend(fill_paths(&internal_solid, Feature::SolidInfill, solid_angle, SliceSettings::spacing(w_s, h), w_s, v, 1.0, isl.object, 0.0));
+                        paths.extend(fill_paths(internal_solid, Feature::SolidInfill, solid_angle, SliceSettings::spacing(w_s, h), w_s, v, 1.0, isl.object, 0.0));
                     }
                     if !bottom.is_empty() {
                         if first {
                             let v = cap_speed(s, v_first, w_s, h);
-                            paths.extend(fill_paths(&bottom, Feature::BottomSurface, solid_angle, SliceSettings::spacing(w_s, h), w_s, v, 1.0, isl.object, 0.0));
+                            paths.extend(fill_paths(bottom, Feature::BottomSurface, solid_angle, SliceSettings::spacing(w_s, h), w_s, v, 1.0, isl.object, 0.0));
                         } else {
-                            let a = bridge_angle(&bottom, 1.0);
+                            let a = bridge_angle(bottom, 1.0);
                             let v = cap_speed(s, s.bridge_speed, w_s, h);
-                            paths.extend(fill_paths(&bottom, Feature::Bridge, a, SliceSettings::spacing(w_s, h), w_s, v, 1.0, isl.object, 0.0));
+                            paths.extend(fill_paths(bottom, Feature::Bridge, a, SliceSettings::spacing(w_s, h), w_s, v, 1.0, isl.object, 0.0));
                         }
                     }
                     if !top.is_empty() {
                         let v = cap_speed(s, if first { v_first } else { s.top_surface_speed }, w_t, h);
-                        paths.extend(fill_paths(&top, Feature::TopSurface, solid_angle, SliceSettings::spacing(w_t, h), w_t, v, 1.0, isl.object, 0.0));
+                        paths.extend(fill_paths(top, Feature::TopSurface, solid_angle, SliceSettings::spacing(w_t, h), w_t, v, 1.0, isl.object, 0.0));
                         if s.ironing && !first {
-                            let iron = poly::offset(&top, -w_t / 2.0);
+                            let iron = poly::offset(top, -w_t / 2.0);
                             paths.extend(fill_paths(&iron, Feature::Ironing, solid_angle + 90.0, 0.1, w_t, 30.0, 0.1, isl.object, 0.0));
                         }
                     }
@@ -984,7 +1071,7 @@ mod tests {
         let top = 10.0 / 0.2;
         assert!(sup[top as usize - 1].body.is_empty() && sup[top as usize - 1].iface.is_empty());
         assert!(!sup[top as usize - 2].iface.is_empty());
-        let layers = plan(&[PlannerObject { regions: &regions, settings: &s, cover: None, support: true, interface_object: None }], &stack, &s);
+        let layers = plan(&[PlannerObject { regions: &regions, settings: &s, cover: None, support: true, interface_object: None, ranges: &[] }], &stack, &s);
         assert!(layers[5].paths.iter().any(|p| p.feature == Feature::Support));
     }
     use glam::Vec3;
@@ -1016,7 +1103,7 @@ mod tests {
         let stack = LayerStack::new(10.0, 0.2, 0.2);
         let regions: Vec<Region> = vec![ring; stack.len()];
         let s = SliceSettings::default();
-        plan(&[PlannerObject { regions: &regions, settings: &s, cover: None, support: true, interface_object: None }], &stack, &s).swap_remove(25).paths
+        plan(&[PlannerObject { regions: &regions, settings: &s, cover: None, support: true, interface_object: None, ranges: &[] }], &stack, &s).swap_remove(25).paths
     }
 
     #[test]
@@ -1091,7 +1178,7 @@ mod tests {
         let stack = LayerStack::new(10.0, 0.2, 0.2);
         let (regions, _) = slice_mesh(&m, &stack.cut_planes());
         let s = SliceSettings { infill_pattern: InfillPattern::Gyroid, ..Default::default() };
-        let layers = plan(&[PlannerObject { regions: &regions, settings: &s, cover: None, support: false, interface_object: None }], &stack, &s);
+        let layers = plan(&[PlannerObject { regions: &regions, settings: &s, cover: None, support: false, interface_object: None, ranges: &[] }], &stack, &s);
         let sparse = |l: &LayerPlan| l.paths.iter().filter(|p| p.feature == Feature::SparseInfill).map(|p| p.length()).sum::<f64>();
         let (a, b) = (sparse(&layers[20]), sparse(&layers[30]));
         assert!(a > 50.0 && b > 50.0, "{a} {b}");
@@ -1107,7 +1194,7 @@ mod tests {
         let stack = LayerStack::new(10.0, 0.2, 0.2);
         let (regions, _) = slice_mesh(&m, &stack.cut_planes());
         let s = SliceSettings::default();
-        let layers = plan(&[PlannerObject { regions: &regions, settings: &s, cover: None, support: true, interface_object: None }], &stack, &s);
+        let layers = plan(&[PlannerObject { regions: &regions, settings: &s, cover: None, support: true, interface_object: None, ranges: &[] }], &stack, &s);
         assert_eq!(layers.len(), 50);
         let feats = |l: &LayerPlan| l.paths.iter().map(|p| p.feature).collect::<std::collections::BTreeSet<_>>();
         assert!(feats(&layers[0]).contains(&Feature::BottomSurface));
@@ -1131,7 +1218,7 @@ mod tests {
         let stack = LayerStack::new(10.0, 0.2, 0.2);
         let regions: Vec<Region> = vec![ring; stack.len()];
         let s = SliceSettings { fuzzy_skin: fuzzy, wall_loops: 3, ..Default::default() };
-        plan(&[PlannerObject { regions: &regions, settings: &s, cover: None, support: true, interface_object: None }], &stack, &s)
+        plan(&[PlannerObject { regions: &regions, settings: &s, cover: None, support: true, interface_object: None, ranges: &[] }], &stack, &s)
     }
 
     fn worst_offset(p: &Path, plain: &Path) -> f64 {

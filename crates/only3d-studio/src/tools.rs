@@ -708,6 +708,9 @@ pub struct AddObjectIn {
     /// [{"shape": {...}, "filament": 2}].
     #[serde(default)]
     pub parts: Option<Vec<only3d_model::Part>>,
+    // slicer overrides, as in update_object (undocumented in the schema: the tool list's budget)
+    #[serde(default)]
+    pub settings: Option<BTreeMap<String, Value>>,
     /// Return an iso render of the new object.
     #[serde(default)]
     pub render: bool,
@@ -752,6 +755,10 @@ pub struct UpdateObjectIn {
     /// settings_catalog's per_object ones.
     #[serde(default)]
     pub settings: Option<BTreeMap<String, Value>>,
+    /// Heights (mm) with their own walls, shells, infill, speeds (replaces the list):
+    /// [{"from": 2, "to": 2.2, "settings": {"infill_pattern": "lightning"}}].
+    #[serde(default)]
+    pub height_ranges: Option<Vec<only3d_model::HeightRange>>,
     #[serde(default)]
     pub render: bool,
 }
@@ -1078,7 +1085,7 @@ pub fn run_slice(s: &mut Studio) -> Result<Arc<SliceOutput>, ToolError> {
         }
         return Err(ToolError::new(f.code.clone(), format!("cannot slice: {}", f.message), f.hint.clone()));
     }
-    let setup = match setup {
+    let mut setup = match setup {
         Some(st) => st,
         None => s.machine.setup(&s.project, &visible)?,
     };
@@ -1088,17 +1095,33 @@ pub fn run_slice(s: &mut Studio) -> Result<Arc<SliceOutput>, ToolError> {
     for (gi, (o, st)) in visible.iter().zip(&setup.object_settings).enumerate() {
         let mut st = st.clone();
         st.extruder = setup.settings.extruder;
+        // height ranges: the object's settings with the range's on top
+        let mut ranges = Vec::new();
+        for r in s.project.object(&o.id).map(|ob| ob.height_ranges.as_slice()).unwrap_or_default() {
+            let mut rs = st.clone();
+            let m: serde_json::Map<String, Value> = r.settings.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let unknown = rs.apply_overrides(&m).map_err(|e| ToolError::new("invalid_settings", format!("object '{}' height {}–{} mm: {e}", o.id, r.from, r.to), "fix the height range's settings with update_object height_ranges"))?;
+            if !unknown.is_empty() {
+                return Err(ToolError::new("unknown_setting", format!("object '{}' height {}–{} mm: unknown setting(s) {}", o.id, r.from, r.to, unknown.join(", ")), "call `settings_schema` to list valid keys"));
+            }
+            ranges.push((r.from, r.to, rs));
+        }
+        if !ranges.is_empty() {
+            setup.notes.push(format!("object '{}' has {} height range{} with settings of their own ({})", o.id, ranges.len(), if ranges.len() == 1 { "" } else { "s" }, ranges.iter().map(|r| format!("{}–{} mm", r.0, r.1)).collect::<Vec<_>>().join(", ")));
+        }
         if multi && !o.parts.is_empty() {
             for (k, part) in o.parts.iter().enumerate() {
                 let mut b = only3d_slice::PlateObject::new(format!("{}#{k}", o.id), part.mesh.clone(), st.clone(), gi);
                 b.name = if part.name.is_empty() || part.name == o.name { o.name.clone() } else { format!("{} · {}", o.name, part.name) };
                 b.filament = part.filament as usize - 1;
+                b.ranges = ranges.clone();
                 bodies.push(b);
             }
         } else {
             let mut b = only3d_slice::PlateObject::new(o.id.clone(), o.mesh.clone(), st, gi);
             b.name = o.name.clone();
             b.filament = if multi { o.filament as usize - 1 } else { 0 };
+            b.ranges = ranges;
             bodies.push(b);
         }
     }
@@ -1474,6 +1497,10 @@ fn t_add_object(s: &mut Studio, i: AddObjectIn) -> Result<ToolOutput, ToolError>
     o.parts = i.parts.unwrap_or_default();
     let auto_place = o.position.is_none();
     s.project.objects.push(o);
+    if let Some(m) = i.settings {
+        let checked = object_settings(s, &id, m, None)?;
+        need_object(s, &id)?.settings = checked;
+    }
     let mut placed = None;
     if auto_place {
         s.changed("add_object");
@@ -1662,7 +1689,11 @@ fn t_update_object(s: &mut Studio, i: UpdateObjectIn) -> Result<ToolOutput, Tool
         None => None,
     };
     let settings = match i.settings {
-        Some(m) => Some(object_settings(s, &i.id, m)?),
+        Some(m) => Some(object_settings(s, &i.id, m, None)?),
+        None => None,
+    };
+    let ranges = match i.height_ranges {
+        Some(r) => Some(height_ranges(s, &i.id, r)?),
         None => None,
     };
     let o = need_object(s, &i.id)?;
@@ -1715,6 +1746,9 @@ fn t_update_object(s: &mut Studio, i: UpdateObjectIn) -> Result<ToolOutput, Tool
     if let Some(v) = settings {
         o.settings = v;
     }
+    if let Some(v) = ranges {
+        o.height_ranges = v;
+    }
     s.changed("update_object");
     let pulled = match &i.push_pull {
         Some(pp) => Some(push_pull(s, &i.id, pp.at, pp.distance)?),
@@ -1731,9 +1765,16 @@ fn t_update_object(s: &mut Studio, i: UpdateObjectIn) -> Result<ToolOutput, Tool
 /// Check an object's new slicer overrides now, not when slicing: each key must be a setting the
 /// slicer applies per object, with a value it takes. null drops a key. A plate-wide key already
 /// stored with the same value is kept (older projects; the slice notes it is ignored).
-fn object_settings(s: &mut Studio, id: &str, new: BTreeMap<String, Value>) -> Result<BTreeMap<String, Value>, ToolError> {
-    use only3d_slice::settings::{bambu_alias, PER_OBJECT};
-    let old = s.project.object(id).map(|o| o.settings.clone()).unwrap_or_default();
+///
+/// With `range` (from, to) the settings are a height range's: only what the slicer decides layer
+/// by layer.
+fn object_settings(s: &mut Studio, id: &str, new: BTreeMap<String, Value>, range: Option<(f64, f64)>) -> Result<BTreeMap<String, Value>, ToolError> {
+    use only3d_slice::settings::{bambu_alias, per_height, PER_OBJECT};
+    let old = if range.is_some() { BTreeMap::new() } else { s.project.object(id).map(|o| o.settings.clone()).unwrap_or_default() };
+    let who = match range {
+        Some((a, b)) => format!("object '{id}' height {a}–{b} mm"),
+        None => format!("object '{id}'"),
+    };
     let known = schema_of::<only3d_slice::SliceSettings>().get("properties").and_then(Value::as_object).cloned().unwrap_or_default();
     // values are checked against the plate's own settings (its nozzle decides line widths)
     let base = {
@@ -1751,19 +1792,49 @@ fn object_settings(s: &mut Studio, id: &str, new: BTreeMap<String, Value>) -> Re
                 Some(a) => format!("only3d calls it {a}"),
                 None => format!("settings an object can override: {}", per()),
             };
-            return Err(ToolError::new("unknown_setting", format!("object '{id}': unknown setting '{k}'"), hint));
+            return Err(ToolError::new("unknown_setting", format!("{who}: unknown setting '{k}'"), hint));
         }
         if !PER_OBJECT.contains(&k.as_str()) && old.get(&k) != Some(&v) {
             return Err(ToolError::new(
                 "plate_setting",
-                format!("object '{id}': '{k}' applies to the whole plate, not one object"),
+                format!("{who}: '{k}' applies to the whole plate, not one object"),
                 format!("set it for the plate with set_process {{\"overrides\": {{\"{k}\": {v}}}}}; `settings_catalog` marks the keys an object can take (per_object)"),
             ));
         }
         let mut one = serde_json::Map::new();
         one.insert(k.clone(), v.clone());
-        base.clone().apply_overrides(&one).map_err(|e| ToolError::new("invalid_setting", format!("object '{id}': {k} = {v}: {e}"), format!("`settings_catalog` gives the type and range of {k}")))?;
+        if range.is_some() && !per_height(&k) {
+            return Err(ToolError::new(
+                "object_setting",
+                format!("{who}: '{k}' applies to the whole object, not a height range"),
+                format!("set it with update_object settings; a height range takes: {}", PER_OBJECT.iter().filter(|k| per_height(k)).copied().collect::<Vec<_>>().join(", ")),
+            ));
+        }
+        let mut one = serde_json::Map::new();
+        one.insert(k.clone(), v.clone());
+        base.clone().apply_overrides(&one).map_err(|e| ToolError::new("invalid_setting", format!("{who}: {k} = {v}: {e}"), format!("`settings_catalog` gives the type and range of {k}")))?;
         out.insert(k, v);
+    }
+    Ok(out)
+}
+
+/// Check an object's new height ranges: each a real slab (from < to, above the plate), none
+/// overlapping another, with settings a height range can take. Returned bottom-up; ranges with
+/// no settings are dropped.
+fn height_ranges(s: &mut Studio, id: &str, mut new: Vec<only3d_model::HeightRange>) -> Result<Vec<only3d_model::HeightRange>, ToolError> {
+    new.sort_by(|a, b| a.from.total_cmp(&b.from));
+    let mut out: Vec<only3d_model::HeightRange> = Vec::new();
+    for mut r in new {
+        if !(r.from.is_finite() && r.to.is_finite() && r.from >= 0.0 && r.to > r.from) {
+            return Err(ToolError::new("bad_height_range", format!("object '{id}': height range {} to {} mm", r.from, r.to), "`from` and `to` are heights above the plate in mm, with 0 <= from < to"));
+        }
+        if let Some(prev) = out.last().filter(|p| p.to > r.from + 1e-9) {
+            return Err(ToolError::new("height_ranges_overlap", format!("object '{id}': height ranges {}–{} mm and {}–{} mm overlap", prev.from, prev.to, r.from, r.to), "make each range start where the one below ends"));
+        }
+        r.settings = object_settings(s, id, r.settings, Some((r.from, r.to)))?;
+        if !r.settings.is_empty() {
+            out.push(r);
+        }
     }
     Ok(out)
 }
@@ -2069,6 +2140,8 @@ pub(crate) fn t_import(s: &mut Studio, i: ImportIn) -> Result<ToolOutput, ToolEr
     let objs = s.evaluator.load_file_with(&full.display().to_string(), &i.vars, &s.project.params)?;
     // colours and filament slots from slicer projects (Bambu Studio / Orca) or 3MF materials
     let FileFilaments { slots: slot_of, note: mut colour_note, plates, warnings, map: slot_map } = import_filaments(s, &full, &objs);
+    let (own, own_note) = import_object_settings(&full, objs.len());
+    colour_note.push_str(&own_note);
     // multi-part objects keep their parts, one body each (as in the slicer), so each is checked
     // on its own and can have its own filament
     let split = |k: usize, main: Option<u32>| -> Option<(Vec<usize>, Vec<only3d_model::Part>)> {
@@ -2131,6 +2204,9 @@ pub(crate) fn t_import(s: &mut Studio, i: ImportIn) -> Result<ToolOutput, ToolEr
             if let Some(f) = slot_of.get(k).copied().flatten() {
                 obj.filament = f;
             }
+            if let Some((st, ranges)) = own.get(k) {
+                (obj.settings, obj.height_ranges) = (st.clone(), ranges.clone());
+            }
             s.project.objects.push(obj);
             ids.push(id);
         }
@@ -2177,7 +2253,15 @@ pub(crate) fn t_import(s: &mut Studio, i: ImportIn) -> Result<ToolOutput, ToolEr
         (1, None, Some((mp, parts))) => (only3d_model::Shape::Import { vars: i.vars.clone(), path: full.display().to_string(), object: None, index: Some(0), parts: Some(mp), repair: i.repair }.into(), Some(parts)),
         _ => (only3d_model::Shape::Import { vars: i.vars.clone(), path: full.display().to_string(), object: i.object.clone(), index: None, parts: None, repair: i.repair }.into(), None),
     };
-    let mut out = t_add_object(s, AddObjectIn { id: i.id, name: Some(stem), shape: node, position: i.position, rotation: None, filament, parts, render: false })?;
+    let mut out = t_add_object(s, AddObjectIn { id: i.id, name: Some(stem), shape: node, position: i.position, rotation: None, filament, parts, settings: None, render: false })?;
+    // a one-object slicer project keeps the object's own settings and height ranges
+    if let (1, None, Some((st, ranges)), Some(id)) = (objs.len(), &i.object, own.first(), out.data.get("id").and_then(|v| v.as_str()).map(String::from)) {
+        if !st.is_empty() || !ranges.is_empty() {
+            let o = need_object(s, &id)?;
+            (o.settings, o.height_ranges) = (st.clone(), ranges.clone());
+            s.changed("import_file");
+        }
+    }
     if let (Some(at), Some(id)) = (i.position, out.data.get("id").and_then(|v| v.as_str()).map(String::from)) {
         let st = settle_import(s, std::slice::from_ref(&id), s.plate, Some(at))?;
         if let Some(n) = st.note {
@@ -2208,6 +2292,61 @@ pub(crate) fn t_import(s: &mut Studio, i: ImportIn) -> Result<ToolOutput, ToolEr
         }
     }
     Ok(out)
+}
+
+type OwnSettings = (BTreeMap<String, Value>, Vec<only3d_model::HeightRange>);
+
+/// Each object's own settings and height ranges from a Bambu Studio / Orca project (.3mf), in
+/// only3d's keys, and a note on what came in and what could not be kept.
+fn import_object_settings(path: &std::path::Path, n: usize) -> (Vec<OwnSettings>, String) {
+    let mut out: Vec<OwnSettings> = vec![Default::default(); n];
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("3mf")) {
+        return (out, String::new());
+    }
+    let Some(meta) = std::fs::read(path).ok().and_then(|b| only3d_geom::io::threemf::read_with_meta(&b).ok()).map(|(_, m)| m) else { return (out, String::new()) };
+    let mut dropped: std::collections::BTreeSet<String> = Default::default();
+    let mut map = |pairs: &[(String, String)], height: bool| -> BTreeMap<String, Value> {
+        let mut m = BTreeMap::new();
+        for (k, v) in pairs {
+            match crate::bambu::object_setting_from_bambu(k, v).filter(|(key, _)| !height || only3d_slice::settings::per_height(key)) {
+                Some((key, val)) => {
+                    m.insert(key.to_string(), val);
+                }
+                // every height range names its layer height and filament; only3d keeps the plate's
+                None if height && matches!(k.as_str(), "layer_height" | "extruder") => {}
+                None => {
+                    dropped.insert(if k == "sparse_infill_pattern" { format!("{k} = {v}") } else { k.clone() });
+                }
+            }
+        }
+        m
+    };
+    let (mut with_settings, mut n_ranges) = (0, 0);
+    for (k, o) in out.iter_mut().enumerate() {
+        o.0 = map(meta.object_settings.get(k).map(Vec::as_slice).unwrap_or_default(), false);
+        let mut ranges: Vec<only3d_model::HeightRange> = meta.object_ranges.get(k).into_iter().flatten().filter(|r| r.0 >= 0.0 && r.1 > r.0).map(|r| only3d_model::HeightRange { from: r.0, to: r.1, settings: map(&r.2, true) }).filter(|r| !r.settings.is_empty()).collect();
+        ranges.sort_by(|a, b| a.from.total_cmp(&b.from));
+        // overlapping ranges: the lower one wins, as when slicing
+        let mut top = 0.0;
+        ranges.retain(|r| {
+            let keep = r.from >= top - 1e-9;
+            if keep {
+                top = r.to;
+            }
+            keep
+        });
+        with_settings += usize::from(!o.0.is_empty());
+        n_ranges += ranges.len();
+        o.1 = ranges;
+    }
+    let mut note = String::new();
+    if with_settings + n_ranges > 0 {
+        note.push_str(&format!("\nFrom the file: {with_settings} object(s) keep settings of their own, and {n_ranges} height range(s) keep theirs (see get_project)."));
+    }
+    if !dropped.is_empty() {
+        note.push_str(&format!("\nObject settings only3d does not keep: {}.", dropped.into_iter().collect::<Vec<_>>().join(", ")));
+    }
+    (out, note)
 }
 
 /// Bring a model file's filament slots (colour + preset) into the project. Returns the project
@@ -3298,7 +3437,20 @@ fn threemf_project(s: &Studio, objects: &[only3d_model::EvaluatedObject], all_pl
                 }
             }
         }
-        out.push(only3d_geom::io::threemf::ObjectData { filament: slot(o.filament), plate: if all_plates { o.plate } else { 1 }, settings: own });
+        // height ranges, in the form Bambu Studio's height range modifier stores them
+        let mut ranges = Vec::new();
+        for r in s.project.object(&o.id).map(|ob| ob.height_ranges.as_slice()).unwrap_or_default() {
+            let mut c = cfg.clone();
+            unmapped.extend(crate::bambu_export::map_overrides(&r.settings, &mut c, &mut []));
+            let mut opts = vec![("extruder".to_string(), "0".to_string()), ("layer_height".to_string(), cfg.get_f64("layer_height").unwrap_or(0.2).to_string())];
+            for (k, val) in c.iter() {
+                if let (only3d_profiles::ConfigValue::Scalar(x), false) = (val, cfg.get(k) == Some(val)) {
+                    opts.push((k.to_string(), x.clone()));
+                }
+            }
+            ranges.push((r.from, r.to, opts));
+        }
+        out.push(only3d_geom::io::threemf::ObjectData { filament: slot(o.filament), plate: if all_plates { o.plate } else { 1 }, settings: own, ranges });
     }
     unmapped.sort();
     unmapped.dedup();
@@ -4054,7 +4206,10 @@ mod tests {
         // a detour limit sends the long ones straight again
         s.call("set_process", json!({"overrides": {"avoid_crossing_walls": true, "max_travel_detour": 0.01}}), Actor::User).unwrap();
         s.call("slice", json!({}), Actor::Agent).unwrap();
-        assert!(s.last_slice.as_ref().unwrap().result.travel.detours < b.detours / 2);
+        // (the ring's own settings apply since add_object takes `settings`: with its six walls
+        // the short detours inside the wall stay, and the hops over the pockets go straight)
+        let limited = s.last_slice.as_ref().unwrap().result.travel;
+        assert!(limited.detours < b.detours * 4 / 5 && limited.air_mm > 0.5 * a.air_mm, "{limited:?} vs {b:?}");
     }
 
     #[test]
@@ -4395,6 +4550,79 @@ mod tests {
         );
         assert!(r.is_ok(), "{:?}", r.err());
         assert!((s.evaluated().unwrap()[0].report.volume_mm3 - 2000.0).abs() < 1.0);
+    }
+
+    /// Infill as the design: no top or bottom layers leaves the infill open (a mesh), and height
+    /// ranges give each layer its own pattern and density (a lawn: gyroid, Hilbert curve,
+    /// lightning). The ranges survive a Bambu 3MF round trip.
+    #[test]
+    fn infill_shows_with_no_shells_and_height_ranges_set_each_layer() {
+        use only3d_slice::Feature;
+        let mut s = Studio::new();
+        // a mesh: grid infill with nothing closing it, top or bottom
+        s.call("add_object", json!({"id": "roof", "shape": {"type": "box", "size": [40, 40, 2]}, "position": [150, 160], "settings": {"top_layers": 0, "bottom_layers": 0, "infill_pattern": "grid", "infill_density": 0.3}}), Actor::Agent).unwrap();
+        assert_eq!(s.project.object("roof").unwrap().settings.len(), 4, "add_object takes settings");
+        s.call("slice", json!({}), Actor::Agent).unwrap();
+        let out = s.last_slice.clone().unwrap();
+        for l in &out.result.layers {
+            assert!(l.paths.iter().all(|p| matches!(p.feature, Feature::OuterWall | Feature::InnerWall | Feature::SparseInfill | Feature::Brim)), "layer {}: only walls and sparse infill", l.index);
+            assert!(l.paths.iter().any(|p| p.feature == Feature::SparseInfill), "layer {}", l.index);
+        }
+        s.call("remove_object", json!({"ids": ["roof"]}), Actor::Agent).unwrap();
+
+        // the lawn: solid below, then one pattern per 0.2 mm layer, open on top
+        s.call("add_object", json!({"id": "lawn", "shape": {"type": "box", "size": [40, 40, 2]}, "position": [150, 160], "settings": {"top_layers": 0}}), Actor::Agent).unwrap();
+        let e = s.call("update_object", json!({"id": "lawn", "height_ranges": [{"from": 1, "to": 2, "settings": {"brim_width": 3}}]}), Actor::Agent).unwrap_err();
+        assert_eq!(e.code, "object_setting");
+        let e = s.call("update_object", json!({"id": "lawn", "height_ranges": [{"from": 1, "to": 2, "settings": {"wall_loops": 3}}, {"from": 1.5, "to": 3, "settings": {"wall_loops": 3}}]}), Actor::Agent).unwrap_err();
+        assert_eq!(e.code, "height_ranges_overlap");
+        let e = s.call("update_object", json!({"id": "lawn", "height_ranges": [{"from": 2, "to": 1, "settings": {"wall_loops": 3}}]}), Actor::Agent).unwrap_err();
+        assert_eq!(e.code, "bad_height_range");
+        assert!(s.project.object("lawn").unwrap().height_ranges.is_empty(), "failed calls change nothing");
+        let ranges = json!([
+            {"from": 1.8, "to": 2.0, "settings": {"infill_pattern": "lightning", "infill_density": 0.5}},
+            {"from": 1.0, "to": 1.2, "settings": {"infill_pattern": "gyroid", "infill_density": 0.8}},
+            {"from": 1.2, "to": 1.4, "settings": {"infill_pattern": "hilbert_curve", "infill_density": 0.6}},
+            {"from": 1.4, "to": 1.6, "settings": {"infill_pattern": "hilbert_curve", "infill_density": 0.4}},
+            {"from": 1.6, "to": 1.8, "settings": {"infill_pattern": "hilbert_curve", "infill_density": 0.2}},
+        ]);
+        s.call("update_object", json!({"id": "lawn", "height_ranges": ranges}), Actor::Agent).unwrap();
+        let kept = s.project.object("lawn").unwrap().height_ranges.clone();
+        assert_eq!(kept.iter().map(|r| r.from).collect::<Vec<_>>(), vec![1.0, 1.2, 1.4, 1.6, 1.8], "stored bottom-up");
+        let r = s.call("slice", json!({}), Actor::Agent).unwrap();
+        assert!(r.text.contains("5 height ranges"), "{}", r.text);
+        let out = s.last_slice.clone().unwrap();
+        let layers = &out.result.layers;
+        assert_eq!(layers.len(), 10);
+        let sparse = |l: usize| -> f64 { layers[l].paths.iter().filter(|p| p.feature == Feature::SparseInfill).map(|p| p.length()).sum() };
+        // nothing closes the top, and every ranged layer is infill of its own density
+        assert!(layers.iter().all(|l| l.paths.iter().all(|p| p.feature != Feature::TopSurface)));
+        let area = 38.0 * 38.0;
+        for (l, density) in [(5, 0.8), (6, 0.6), (7, 0.4), (8, 0.2)] {
+            let share = sparse(l) * 0.45 / area;
+            assert!(share > density * 0.7 && share < density * 1.5, "layer {l}: {share} for {density}");
+        }
+        // Hilbert layers turn only at right angles; the gyroid's waves don't
+        let axis = |l: usize| layers[l].paths.iter().filter(|p| p.feature == Feature::SparseInfill).all(|p| p.pts.windows(2).all(|w| (w[0][0] - w[1][0]).abs() < 1e-6 || (w[0][1] - w[1][1]).abs() < 1e-6));
+        assert!(axis(6) && axis(7) && axis(8) && !axis(5));
+        // lightning covers the open top: many short branches
+        assert!(sparse(9) > 500.0 && layers[9].paths.iter().filter(|p| p.feature == Feature::SparseInfill).count() > 100, "{}", sparse(9));
+
+        // out to a Bambu project and back: the settings and the ranges are the same
+        let dir = std::env::temp_dir().join(format!("o3d_lawn_{}_{}", std::process::id(), crate::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lawn.3mf");
+        s.call("export", json!({"path": path.to_str().unwrap()}), Actor::Agent).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name("Metadata/layer_config_ranges.xml").unwrap(), &mut xml).unwrap();
+        assert!(xml.contains("<range min_z=\"1.8\" max_z=\"2\">") && xml.contains("<option opt_key=\"sparse_infill_pattern\">lightning</option>") && xml.contains("<option opt_key=\"sparse_infill_density\">60%</option>"), "{xml}");
+        let mut b = Studio::new();
+        let r = b.call("import_file", json!({"path": path.to_str().unwrap()}), Actor::Agent).unwrap();
+        assert!(r.text.contains("5 height range(s)"), "{}", r.text);
+        let o = &b.project.objects[0];
+        assert_eq!(o.settings.get("top_layers"), Some(&json!(0)));
+        assert_eq!(o.height_ranges, kept);
     }
 
     #[test]

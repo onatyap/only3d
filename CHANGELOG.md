@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Infill as the design:** what Bambu's "When Infill Becomes the Design" post does, natively.
+  - `top_layers: 0` and `bottom_layers: 0` now mean none. Before, one solid top surface and a
+    solid first layer still printed, so an open mesh (grid infill with no shells) came out closed.
+  - Two more infill patterns: `hilbert_curve` (one maze-like curve of right-angle turns) and
+    `lightning` (trees that grow from the walls only under what needs holding up; with no top
+    layers they cover the open top). Bambu presets that ask for `hilbertcurve` or `lightning`
+    print them instead of grid with a warning.
+  - **Height ranges:** `update_object` takes `height_ranges`, slabs between two heights that
+    print with their own walls, shells, infill and speeds, like Bambu Studio's height range
+    modifier: `[{"from": 1.8, "to": 2, "settings": {"infill_pattern": "lightning",
+    "infill_density": 0.5}}]`. Layer heights stay the plate's. The inspector lists them.
+  - Bambu projects keep them both ways: a `.3mf` import reads each object's own settings and
+    its height ranges (`layer_config_ranges.xml`), and the `.3mf` export writes them, so a lawn
+    set up here opens the same in Bambu Studio. Settings only3d does not keep are named.
+  - `add_object` takes `settings`; before, it dropped them without a word.
+
 - **Texts for more printer alerts:** only3d now downloads Bambu's code list for a connected
   printer's model (the list Bambu Studio and Handy use), at most once a day, so alerts have
   their texts without Bambu Studio installed and as new as Bambu's. It sends the model part of

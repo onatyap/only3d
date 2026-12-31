@@ -282,6 +282,19 @@ pub struct Object {
     /// Per-object slicer overrides, e.g. {"infill_density": 0.4, "wall_loops": 4}.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, serde_json::Value>,
+    // Heights that print with settings of their own (Bambu Studio's height range modifier).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub height_ranges: Vec<HeightRange>,
+}
+
+// A slab of an object, between two heights above the plate (mm), with its own slicer settings
+// for the layers in between. (Plain comments: the tool list has a size budget.)
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub struct HeightRange {
+    pub from: f64,
+    pub to: f64,
+    pub settings: BTreeMap<String, serde_json::Value>,
 }
 
 fn is_zero3(v: &[f32; 3]) -> bool {
@@ -300,7 +313,7 @@ fn default_slot() -> u32 {
 impl Object {
     pub fn new(id: impl Into<String>, shape: Node) -> Self {
         let id = id.into();
-        Object { name: id.clone(), id, shape, position: None, rotation: [0.0; 3], scale: [1.0; 3], filament: 1, plate: 1, hidden: false, locked: false, parts: Vec::new(), settings: BTreeMap::new() }
+        Object { name: id.clone(), id, shape, position: None, rotation: [0.0; 3], scale: [1.0; 3], filament: 1, plate: 1, hidden: false, locked: false, parts: Vec::new(), settings: BTreeMap::new(), height_ranges: Vec::new() }
     }
 
     /// Orientation + scale (no placement).

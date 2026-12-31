@@ -9,6 +9,8 @@
 pub mod arachne;
 pub mod gcode;
 pub mod gyroid;
+pub mod hilbert;
+pub mod lightning;
 pub mod multi;
 pub mod package;
 pub mod planner;
@@ -63,13 +65,17 @@ pub struct PlateObject {
     /// The job object this body belongs to: the bodies of a multi-part object share it (one
     /// object for labels, skipping and grams). Later bodies of a group win where they overlap.
     pub group: usize,
+    /// Height ranges that print with settings of their own: (from z, up to z, settings), z in
+    /// mm above the plate. A layer whose middle lies in a range takes that range's settings
+    /// (walls, shells, infill, speeds); layer heights stay the plate's.
+    pub ranges: Vec<(f64, f64, SliceSettings)>,
 }
 
 impl PlateObject {
     /// A single-body object in filament 0.
     pub fn new(id: impl Into<String>, mesh: Arc<Mesh>, settings: SliceSettings, group: usize) -> Self {
         let id = id.into();
-        PlateObject { name: id.clone(), id, mesh, settings, filament: 0, group }
+        PlateObject { name: id.clone(), id, mesh, settings, filament: 0, group, ranges: Vec::new() }
     }
 }
 
@@ -191,18 +197,15 @@ pub fn slice(job: &SliceJob, hooks: &dyn MachineHooks) -> Result<SliceResult, Sl
     };
     // per-object settings share the plate's layer heights and machine settings; with several
     // filaments each body takes its filament's flow limits
-    let obj_settings: Vec<SliceSettings> = objs
-        .iter()
-        .zip(&iface_fil)
-        .map(|(o, fi)| {
-            let mut s = o.settings.clone();
-            s.support_interface_filament = fi.map_or(0, |f| f as u32 + 1);
-            s.layer_height = g.layer_height;
-            s.first_layer_height = g.first_layer_height;
-            s.max_volumetric_speed = if multi { job.filament_settings.get(o.filament).map(|f| f.max_volumetric_speed).unwrap_or(g.max_volumetric_speed) } else { g.max_volumetric_speed };
-            s
-        })
-        .collect();
+    let plate_wide = |mut s: SliceSettings, o: &PlateObject, fi: Option<usize>| {
+        s.support_interface_filament = fi.map_or(0, |f| f as u32 + 1);
+        s.layer_height = g.layer_height;
+        s.first_layer_height = g.first_layer_height;
+        s.max_volumetric_speed = if multi { job.filament_settings.get(o.filament).map(|f| f.max_volumetric_speed).unwrap_or(g.max_volumetric_speed) } else { g.max_volumetric_speed };
+        s
+    };
+    let obj_settings: Vec<SliceSettings> = objs.iter().zip(&iface_fil).map(|(o, fi)| plate_wide(o.settings.clone(), o, *fi)).collect();
+    let obj_ranges: Vec<Vec<(f64, f64, SliceSettings)>> = objs.iter().zip(&iface_fil).map(|(o, fi)| o.ranges.iter().map(|r| (r.0, r.1, plate_wide(r.2.clone(), o, *fi))).collect()).collect();
     let mut seen_group: std::collections::HashSet<usize> = Default::default();
     // a support roof in another filament prints as an object of its own (after the bodies, the
     // tower's after those), counted with its part
@@ -218,7 +221,7 @@ pub fn slice(job: &SliceJob, hooks: &dyn MachineHooks) -> Result<SliceResult, Sl
                 roofs.push((i, f));
                 objs.len() + roofs.len() - 1
             });
-            planner::PlannerObject { regions: r, settings: s, cover: covers.get(&o.group).map(|c| c.as_slice()), support, interface_object }
+            planner::PlannerObject { regions: r, settings: s, cover: covers.get(&o.group).map(|c| c.as_slice()), support, interface_object, ranges: &obj_ranges[i] }
         })
         .collect();
     let mut layers = planner::plan(&pobjs, &stack, g);
