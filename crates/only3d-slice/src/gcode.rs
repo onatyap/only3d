@@ -398,7 +398,6 @@ impl<'a> Emitter<'a> {
 
     fn extrude(&mut self, path: &Path, h: f64, speed_scale: f64) -> f64 {
         let s = self.s;
-        let v = (path.speed * speed_scale).max(s.min_print_speed.min(path.speed));
         let e_per_mm = SliceSettings::bead_area(path.width, h) * path.flow * s.flow_ratio / s.filament_area();
         let mut pts = path.pts.clone();
         // a line whose width varies (Arachne): each segment at the mean of its ends' widths
@@ -409,11 +408,6 @@ impl<'a> Emitter<'a> {
                 widths.push(w);
             }
         }
-        let feed = (v * 60.0).round();
-        if (feed - self.feed).abs() > 0.5 {
-            self.raw(format!("G1 F{}", feed));
-            self.feed = feed;
-        }
         let mut total_t = 0.0;
         let n = pts.len();
         for i in 1..n {
@@ -421,6 +415,14 @@ impl<'a> Emitter<'a> {
             let d = dist(a, b);
             if d < 1e-5 {
                 continue;
+            }
+            // the segment's own speed: a wall slows down over an overhang
+            let vs = path.segment_speed(i);
+            let v = (vs * speed_scale).max(s.min_print_speed.min(vs));
+            let feed = (v * 60.0).round();
+            if (feed - self.feed).abs() > 0.5 {
+                self.raw(format!("G1 F{}", feed));
+                self.feed = feed;
             }
             let v0 = if i >= 2 { junction(v, pts[i - 2], a, b) } else { JERK.min(v) };
             let v1 = if i + 1 < n { junction(v, a, b, pts[i + 1]) } else { JERK.min(v) };
@@ -587,8 +589,9 @@ fn layer_time_estimate(l: &LayerPlan, s: &SliceSettings, scale: f64) -> (f64, f6
             pts.push(pts[0]);
         }
         let n = pts.len();
-        let v = (p.speed * scale).max(s.min_print_speed.min(p.speed));
         for i in 1..n {
+            let vs = p.segment_speed(i);
+            let v = (vs * scale).max(s.min_print_speed.min(vs));
             let v0 = if i >= 2 { junction(v, pts[i - 2], pts[i - 1], pts[i]) } else { JERK.min(v) };
             let v1 = if i + 1 < n { junction(v, pts[i - 1], pts[i], pts[i + 1]) } else { JERK.min(v) };
             te += move_time(dist(pts[i - 1], pts[i]), v, acc(s, accel), v0, v1);
