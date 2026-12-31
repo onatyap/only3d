@@ -7,6 +7,7 @@
 //! implementation (the H2D one renders Bambu Studio's own templates).
 
 pub mod arachne;
+pub mod connect;
 pub mod gcode;
 pub mod gyroid;
 pub mod hilbert;
