@@ -103,6 +103,8 @@ pub(crate) fn map_overrides(ov: &std::collections::BTreeMap<String, Value>, proc
             ("support_interface_speed", Some(x)) => set_all(process, "support_interface_speed", &x.to_string()),
             ("solid_infill_speed", Some(x)) => set_all(process, "internal_solid_infill_speed", &x.to_string()),
             ("bridge_speed", Some(x)) => set_all(process, "bridge_speed", &x.to_string()),
+            ("vertical_shell_speed", Some(x)) => set_all(process, "vertical_shell_speed", &x.to_string()),
+            ("overhang_slowdown", _) => set_all(process, "enable_overhang_speed", if v.as_bool().unwrap_or(f.unwrap_or(1.0) != 0.0) { "1" } else { "0" }),
             ("first_layer_speed", Some(x)) => set_all(process, "initial_layer_speed", &x.to_string()),
             ("first_layer_infill_speed", Some(x)) => set_all(process, "initial_layer_infill_speed", &x.to_string()),
             ("bed_temp", Some(x)) => filaments.iter_mut().for_each(|c| set_all(c, "textured_plate_temp", &x.round().to_string())),
